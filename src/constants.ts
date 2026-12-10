@@ -8,4 +8,5 @@ export const DEFAULT_STATE: PluginState = {
   enable1MContext: false,
   customModels: {},
   fetchedModels: {},
+  enableTheme: false,
 };

@@ -631,8 +631,17 @@ console.log("Portable execution, host channel adapters and metadata-based model 
 
 const display = await loadModule("../src/session-display.ts");
 {
-  // 切换会话页签后渠道高亮必须跟随会话：优先读对话级记录，无记录则清空交由宿主重新确定
-  const localSaved = { selectedCli: 'claude', selectedModel: '', effort: 'high', enable1MContext: false, selectedProviderId: 'leaked-from-other-session', activeChannelType: 'system' };
+  // 切换会话页签后渠道高亮必须跟随会话：优先读对话级记录，无记录时不得继承其他页签的插件渠道（全局系统渠道可沿用）
+  const localSaved = {
+    selectedCli: 'claude',
+    selectedModel: '',
+    effort: 'high',
+    enable1MContext: false,
+    selectedProviderId: 'plugin_model-switcher_b',
+    activeChannelType: 'plugin',
+    activePluginChannelId: 'b',
+    pluginChannels: { claude: [{ id: 'b' }] },
+  };
   const withSessions = {
     ...localSaved,
     sessionChannels: {
@@ -648,9 +657,15 @@ const display = await loadModule("../src/session-display.ts");
   assert.equal(pluginTab.activeChannelType, 'plugin');
   assert.equal(pluginTab.activePluginChannelId, 'b');
   const freshTab = display.withSessionDisplay(withSessions, { ...noProvider, stableKey: 'C' });
-  assert.equal(freshTab.selectedProviderId, '', 'A tab without a record must not inherit another tab channel');
+  assert.equal(freshTab.selectedProviderId, '', 'A tab without a record must not inherit another tab plugin channel');
   assert.equal(freshTab.activeChannelType, 'system');
   assert.equal(freshTab.activePluginChannelId, undefined);
+  const freshSystemTab = display.withSessionDisplay(
+    { ...withSessions, selectedProviderId: 'provider-a', activeChannelType: 'system', activePluginChannelId: undefined },
+    { ...noProvider, stableKey: 'C' },
+  );
+  assert.equal(freshSystemTab.selectedProviderId, 'provider-a', 'A fresh tab inherits the engine-global system channel');
+  assert.equal(freshSystemTab.activeChannelType, 'system');
 }
 {
   const state = { selectedCli: 'omp', activeChannelType: 'plugin', activePluginChannelId: 'a', pluginChannels: { omp: [{ id: 'a' }, { id: 'b' }] } };
@@ -889,16 +904,37 @@ menu.memoizedProps.onChannelChange = (engine, providerId) => {
   // The host callback returns void while its backend mutation is still pending.
   setTimeout(() => { menu.memoizedProps.selectedChannels = { [engine]: providerId }; }, 40);
 };
-for (const engine of ['dsh', 'agy', 'opencode', 'qoder', 'qoder-cn', 'minimax', 'codebuddy']) {
+for (const engine of ['dsh', 'agy', 'opencode', 'qoder', 'qoder-cn', 'minimax']) {
   footer.memoizedProps.active = null;
   storage.set(activeKey, 'null');
   const storedBefore = [...storage];
   const before = calls.length;
   const callbacksBefore = channelCalls.length;
-  // 4196fd3 起独立渠道白名单已移除：independentChannelError 对所有引擎返回 null，
-  // 这些 CLI 与其它引擎一样可选独立渠道。该行为由 src/system-bridge.test.ts 守护。
+  // 07be886 起这些引擎只把供应商当展示数据，拒绝独立/自定义渠道，仅允许切回原生配置。
+  for (const rejectedProviderId of [bridge.pluginProviderId('unsupported'), 'system-custom']) {
+    await assert.rejects(
+      () => sync.applyChannelSelectionToHost({ engine, providerId: rejectedProviderId }),
+      /暂不支持独立渠道/,
+      `${engine}: unsupported independent channel must reject`,
+    );
+  }
+  for (const providerId of [bridge.NATIVE_PROVIDER_ID, '__local_config_toml__', '']) {
+    await sync.applyChannelSelectionToHost({ engine, providerId });
+    assert.deepEqual(channelCalls.at(-1), [engine, providerId], `${engine}: native channel selection reaches the host`);
+  }
+  assert.equal(calls.length, before, `${engine}: host-delegated channel switch must not invoke IPC itself`);
+  assert.equal(channelCalls.length, callbacksBefore + 3, `${engine}: native selections delegate to the host once`);
+  assert.deepEqual([...storage], storedBefore, `${engine}: host-delegated selection must not touch plugin storage`);
+}
+{
+  const engine = 'codebuddy';
+  footer.memoizedProps.active = null;
+  storage.set(activeKey, 'null');
+  const storedBefore = [...storage];
+  const before = calls.length;
+  const callbacksBefore = channelCalls.length;
   for (const providerId of [
-    bridge.pluginProviderId('unsupported'),
+    bridge.pluginProviderId('supported'),
     'system-custom',
     bridge.NATIVE_PROVIDER_ID,
     '__local_config_toml__',
@@ -911,7 +947,7 @@ for (const engine of ['dsh', 'agy', 'opencode', 'qoder', 'qoder-cn', 'minimax', 
   assert.equal(channelCalls.length, callbacksBefore + 5, `${engine}: every selection delegates to the host once`);
   assert.deepEqual([...storage], storedBefore, `${engine}: host-delegated selection must not touch plugin storage`);
 }
-console.log('Independent and native channels are selectable on every engine and delegate to the host.');
+console.log('Independent and native channel gates match engine capabilities and delegate to the host.');
 for (const session of [pending, history, null]) {
   menu.memoizedProps.selectedChannels = { codex: 'before' };
   footer.memoizedProps.active = session;

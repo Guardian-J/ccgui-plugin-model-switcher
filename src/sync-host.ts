@@ -20,20 +20,23 @@ export interface HostStoreActions {
   setActiveEngine?: (engine: string) => unknown;
 }
 
-/** 宿主 zustand store；发请求读 bySession[key].activeEffort。 */
+/** 宿主 zustand store 状态切片；发请求读 bySession[key].activeEffort。 */
+export interface HostChatStoreState {
+  active?: HostSession | null;
+  bySession?: Record<string, { activeEffort?: string | null; activeModel?: string | null; activeProvider?: string | null; [key: string]: unknown }>;
+  efforts?: Record<string, string>;
+  models?: Record<string, string>;
+  providers?: Record<string, string>;
+  openTabs?: Array<HostSession>;
+  /** 宿主按会话 key 记的生成中标记；bySession 记录缺 streaming 时用它判断。 */
+  streamingByKey?: Record<string, boolean>;
+  setEffort?: (engine: string, effort: string) => unknown;
+  setModel?: (engine: string, model: string) => unknown;
+  setActiveEngine?: (engine: string) => unknown;
+}
+
 export interface HostChatStore {
-  getState: () => {
-    active?: HostSession | null;
-    bySession?: Record<string, { activeEffort?: string | null; activeModel?: string | null; activeProvider?: string | null; [key: string]: unknown }>;
-    efforts?: Record<string, string>;
-    models?: Record<string, string>;
-    openTabs?: Array<HostSession>;
-    /** 宿主按会话 key 记的生成中标记；bySession 记录缺 streaming 时用它判断。 */
-    streamingByKey?: Record<string, boolean>;
-    setEffort?: (engine: string, effort: string) => unknown;
-    setModel?: (engine: string, model: string) => unknown;
-    setActiveEngine?: (engine: string) => unknown;
-  };
+  getState: () => HostChatStoreState;
   setState: (
     partial:
       | Record<string, unknown>
@@ -41,6 +44,37 @@ export interface HostChatStore {
   ) => void;
   /** zustand 的订阅入口；拿到的 store 快照可能没有，缺省时延后应用走轮询。 */
   subscribe?: (listener: () => void) => () => void;
+}
+
+let hostSelectionSwitchDepth = 0;
+
+export function beginHostSelectionSwitch(): void {
+  hostSelectionSwitchDepth += 1;
+}
+
+export function endHostSelectionSwitch(): void {
+  hostSelectionSwitchDepth = Math.max(0, hostSelectionSwitchDepth - 1);
+}
+
+export function isHostSelectionSwitching(): boolean {
+  return hostSelectionSwitchDepth > 0;
+}
+
+export function retargetHostEngine(engine: CliEngineId, anchor?: HTMLElement | null): void {
+  const btn = findBuiltinTriggerButton(anchor);
+  const store = btn ? findHostChatStoreForTrigger(btn) : null;
+  const actions = findHostStoreActions(anchor);
+  const callbacks = getHostCliMenuProps(anchor, { includeLastUsed: false, triggerButton: btn });
+  const storeSetActiveEngine = store?.getState().setActiveEngine;
+  if (typeof storeSetActiveEngine === "function") {
+    storeSetActiveEngine(engine);
+    return;
+  }
+  if (actions?.setActiveEngine) {
+    actions.setActiveEngine(engine);
+    return;
+  }
+  callbacks?.onChange?.(engine);
 }
 
 /** MessageTimeline / SessionTimeline 拿到的 bySession 切片，和 store 是同一引用。 */
@@ -988,6 +1022,7 @@ async function patchSessionEffort(
   effort: string,
   session: HostSession | null,
   live?: HostSessionState | null,
+  skipStoreAction = false,
 ): Promise<boolean> {
   console.warn(`[model-switcher] ===== patchSessionEffort 开始 =====`);
   console.warn(`[model-switcher] 入参: engine=${engine}, effort=${effort}, sessionId=${session?.sessionId}, ctx.sessions=${ctx?.sessions ? "✓" : "✗"}`);
@@ -1012,7 +1047,7 @@ async function patchSessionEffort(
       console.warn(`[model-switcher] ctx.sessions.setEffort 失败，fallback 到底层 patch:`, err);
     }
   }
-  const result = await patchHostSessionEffort(store, engine, effort, session, live);
+  const result = await patchHostSessionEffort(store, engine, effort, session, live, skipStoreAction);
   console.warn(`[model-switcher] ===== patchSessionEffort 完成 (结果=${result}) =====`);
   return result;
 }
@@ -1030,6 +1065,7 @@ export async function patchHostSessionEffort(
   effort: string,
   session: HostSession | null,
   live?: HostSessionState | null,
+  skipStoreAction = false,
 ): Promise<boolean> {
   const sessionId = session?.sessionId ?? null;
   console.warn(`[model-switcher] patchHostSessionEffort 入参: store=${store ? "✓" : "✗"}, live=${live ? "✓" : "✗"}, sessionId=${sessionId ?? "null"}`);
@@ -1059,7 +1095,7 @@ export async function patchHostSessionEffort(
       const state = store.getState();
       const currentActive = session ?? state.active ?? null;
 
-      if (typeof state.setEffort === "function") {
+      if (!skipStoreAction && typeof state.setEffort === "function") {
         try {
           await Promise.resolve(state.setEffort(engine, effort));
         } catch (err) {
@@ -1070,8 +1106,9 @@ export async function patchHostSessionEffort(
       store.setState((prev) => {
         const s = prev as Record<string, unknown>;
         const patch: Record<string, unknown> = {};
-        if (currentActive && currentActive.engine === engine) {
-          patch.active = { ...currentActive, effort };
+        const liveActive = (s.active && typeof s.active === "object" ? (s.active as HostSession) : null) ?? currentActive;
+        if (liveActive && liveActive.engine === engine) {
+          patch.active = { ...liveActive, effort };
         }
         if (Array.isArray(s.openTabs)) {
           patch.openTabs = (s.openTabs as HostSession[]).map((tab) => {
@@ -1152,6 +1189,7 @@ export async function patchHostSessionModel(
   session: HostSession | null,
   live?: HostSessionState | null,
   streaming = false,
+  skipStoreAction = false,
 ): Promise<boolean> {
   const sessionId = session?.sessionId ?? null;
   const holdDisplay = streaming && Boolean(sessionId);
@@ -1176,7 +1214,7 @@ export async function patchHostSessionModel(
       const state = store.getState();
       const currentActive = session ?? state.active ?? null;
 
-      if (typeof state.setModel === "function") {
+      if (!skipStoreAction && typeof state.setModel === "function") {
         try {
           await Promise.resolve(state.setModel(engine, model));
         } catch (err) {
@@ -1187,8 +1225,9 @@ export async function patchHostSessionModel(
       store.setState((prev) => {
         const s = prev as Record<string, unknown>;
         const patch: Record<string, unknown> = {};
-        if (currentActive && currentActive.engine === engine) {
-          patch.active = { ...currentActive, model: model || undefined };
+        const liveActive = (s.active && typeof s.active === "object" ? (s.active as HostSession) : null) ?? currentActive;
+        if (liveActive && liveActive.engine === engine) {
+          patch.active = { ...liveActive, model: model || undefined };
         }
         if (Array.isArray(s.openTabs)) {
           patch.openTabs = (s.openTabs as HostSession[]).map((tab) => {
@@ -1405,8 +1444,7 @@ export async function applyModelSelectionToHost(params: {
       } catch (e) {
         console.warn("[model-switcher] store.setActiveEngine 失败:", e);
       }
-    }
-    if (actions?.setActiveEngine) {
+    } else if (actions?.setActiveEngine) {
       actions.setActiveEngine(engine);
     } else if (callbacks?.onChange) {
       callbacks.onChange(engine);
@@ -1424,19 +1462,21 @@ export async function applyModelSelectionToHost(params: {
     // 模型切换：仅当调用方显式传入 model 时才更新模型（undefined 代表只改档位，不动当前模型）
     if (finalModel !== undefined) {
       const storeSetModel = store?.getState().setModel;
+      let calledStoreSetModel = false;
       if (typeof storeSetModel === "function") {
         try {
           await Promise.resolve(storeSetModel(engine, finalModel));
+          calledStoreSetModel = true;
         } catch (e) {
           console.warn("[model-switcher] store.setModel 失败:", e);
         }
-      }
-      if (actions?.setModel) {
+      } else if (actions?.setModel) {
         await Promise.resolve(actions.setModel(engine, finalModel));
+        calledStoreSetModel = true;
       } else if (callbacks?.onModelChange) {
         callbacks.onModelChange(engine, finalModel);
       }
-      await patchHostSessionModel(store, engine, finalModel, active, liveSession, sessionStreaming);
+      await patchHostSessionModel(store, engine, finalModel, active, liveSession, sessionStreaming, calledStoreSetModel);
       // 生成中的选择统一压到本轮结束：这一轮跑的是旧值，宿主 done 盖戳与
       // refreshSessions 都读会话内存/session_models/session_efforts，
       // 提前写内存或数据库都会把显示和这一轮的历史元信息改错。
@@ -1469,19 +1509,21 @@ export async function applyModelSelectionToHost(params: {
         console.warn(`[model-switcher] 本轮正在生成，档位 ${effectiveHostEffort} 延迟到本轮结束后生效`);
       } else {
         const storeSetEffort = store?.getState().setEffort;
+        let calledStoreSetEffort = false;
         if (typeof storeSetEffort === "function") {
           try {
             await Promise.resolve(storeSetEffort(engine, effectiveHostEffort));
+            calledStoreSetEffort = true;
           } catch (e) {
             console.warn("[model-switcher] store.setEffort 失败:", e);
           }
-        }
-        if (actions?.setEffort) {
+        } else if (actions?.setEffort) {
           await Promise.resolve(actions.setEffort(engine, effectiveHostEffort));
+          calledStoreSetEffort = true;
         } else if (callbacks?.onEffortChange) {
           callbacks.onEffortChange(engine, effectiveHostEffort);
         }
-        patched = await patchSessionEffort(params.ctx, store, engine, effectiveHostEffort, active, liveSession);
+        patched = await patchSessionEffort(params.ctx, store, engine, effectiveHostEffort, active, liveSession, calledStoreSetEffort);
       }
     }
   } catch (err) {

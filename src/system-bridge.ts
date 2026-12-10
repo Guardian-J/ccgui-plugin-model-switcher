@@ -543,7 +543,7 @@ const PI_FAMILY_AUTH_METADATA: Record<string, { name: string; baseUrl: string; a
   anthropic: { name: "Anthropic", baseUrl: "https://api.anthropic.com", api: "anthropic-messages" },
   openai: { name: "OpenAI", baseUrl: "https://api.openai.com/v1", api: "openai-responses" },
   "openai-codex": { name: "ChatGPT (Codex)", baseUrl: "https://chatgpt.com/backend-api", api: "openai-responses" },
-  google: { name: "Google Gemini", baseUrl: "https://generativelanguage.googleapis.com", api: "google-generative-ai" },
+  google: { name: "Google Gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta", api: "google-generative-ai" },
   deepseek: { name: "DeepSeek", baseUrl: "https://api.deepseek.com", api: "openai-completions" },
   xai: { name: "xAI (Grok)", baseUrl: "https://api.x.ai/v1", api: "openai-completions" },
   "xai-oauth": { name: "xAI (Grok)", baseUrl: "https://api.x.ai/v1", api: "openai-completions" },
@@ -1182,18 +1182,36 @@ async function readPiFamilyModelsConfig(engine: "pi" | "omp"): Promise<{
 }
 
 /** omp / pi 独立渠道必须写入 models.yml / models.json，并带上 api 协议与 auth: apiKey（禁止 OAuth 塑形）。 */
+function normalizePiFamilyBaseUrl(baseUrl: string, api: PiFamilyApiProtocol): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  if (api === "google-generative-ai") {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.pathname === "" || parsed.pathname === "/") {
+        return `${trimmed}/v1beta`;
+      }
+    } catch {
+      if (/^https?:\/\/generativelanguage\.googleapis\.com$/i.test(trimmed)) {
+        return `${trimmed}/v1beta`;
+      }
+    }
+  }
+  return trimmed;
+}
+
 async function applyPiFamilyPluginChannel(
   engine: "pi" | "omp",
   channel: CustomPluginChannel,
   providerId = pluginProviderId(channel.id),
 ): Promise<void> {
+  const api = isPiFamilyApiProtocol(channel.api || "") ? channel.api! : DEFAULT_PI_FAMILY_API;
   return enqueueSerial(`pi_family_models_rmw:${engine}`, async () => {
     const { text, format } = await readPiFamilyModelsConfig(engine);
     const next = upsertPiFamilyProviderText(text, format, providerId, {
       name: channel.name,
-      baseUrl: channel.baseUrl,
+      baseUrl: normalizePiFamilyBaseUrl(channel.baseUrl, api),
       apiKey: channel.apiKey,
-      api: isPiFamilyApiProtocol(channel.api || "") ? channel.api! : DEFAULT_PI_FAMILY_API,
+      api,
       model: channel.model,
     });
     await invokeTauri("pi_family_models_config_write", { engine, text: next });
@@ -1234,13 +1252,14 @@ export async function ensurePiFamilyModelConfigured(
       if (existing && missing.length === 0) {
         return;
       }
+      const resolvedApi = isPiFamilyApiProtocol(existing?.api || channel.api || "")
+        ? ((existing?.api || channel.api) as PiFamilyApiProtocol)
+        : DEFAULT_PI_FAMILY_API;
       const patch = {
         name: existing?.name || channel.name || channel.id,
-        baseUrl: existing?.baseUrl || channel.baseUrl || "",
+        baseUrl: normalizePiFamilyBaseUrl(existing?.baseUrl || channel.baseUrl || "", resolvedApi),
         apiKey: existing?.apiKey || channel.apiKey || "",
-        api: isPiFamilyApiProtocol(existing?.api || channel.api || "")
-          ? ((existing?.api || channel.api) as PiFamilyApiProtocol)
-          : DEFAULT_PI_FAMILY_API,
+        api: resolvedApi,
         models: [...bareModels, ...(existing?.models || [])],
       };
       const next = upsertPiFamilyProviderText(text, format, id, patch);
@@ -1343,13 +1362,14 @@ export async function updatePiFamilyModelMetadata(
         return next;
       });
       if (!effective) return null;
+      const resolvedApi = isPiFamilyApiProtocol(existing.api || channel.api || "")
+        ? ((existing.api || channel.api) as PiFamilyApiProtocol)
+        : DEFAULT_PI_FAMILY_API;
       const patch: PiFamilyProviderPatch = {
         name: existing.name || channel.name || channel.id,
-        baseUrl: existing.baseUrl || channel.baseUrl || "",
+        baseUrl: normalizePiFamilyBaseUrl(existing.baseUrl || channel.baseUrl || "", resolvedApi),
         apiKey: existing.apiKey || channel.apiKey || "",
-        api: isPiFamilyApiProtocol(existing.api || channel.api || "")
-          ? ((existing.api || channel.api) as PiFamilyApiProtocol)
-          : DEFAULT_PI_FAMILY_API,
+        api: resolvedApi,
         models,
       };
       const next = upsertPiFamilyProviderText(text, format, id, patch);
@@ -1438,16 +1458,22 @@ export async function updatePiFamilyModelEffort(
       const providers = parsePiFamilyProviders(text, format);
       const existing = providers[id];
       if (!existing) return;
-      const api = existing.api || channel.api || "";
-      const mode = api === "anthropic-messages"
+      const resolvedApi = isPiFamilyApiProtocol(existing.api || channel.api || "")
+        ? ((existing.api || channel.api) as PiFamilyApiProtocol)
+        : DEFAULT_PI_FAMILY_API;
+      const isGoogleApi = resolvedApi === "google-generative-ai";
+      const isGemini3Plus = /gemini-(?:[3-9]|[1-9]\d+)/i.test(bareModel);
+      const mode = resolvedApi === "anthropic-messages"
         ? "anthropic-adaptive"
-        : api === "google-generative-ai"
-          ? "google-level"
+        : isGoogleApi
+          ? (isGemini3Plus ? "google-level" : "budget")
           : "effort";
       const target1MContext = (bareModel.toLowerCase().includes("gemini") || bareModel.toLowerCase().includes("kimi")) ? 1048576 : 1000000;
       // OMP / PI 原生最高思考级别为 "max"（仅接受 minimal/low/medium/high/xhigh/max）。
-      // ultra 模式适配：将 ultra 映射为 CLI 原生支持的最高级别 "max"，防止 CLI 丢弃 defaultLevel 或无法解析。
+      // Google 协议的 mapEffortToGoogleThinkingLevel 会把 xhigh/max 映射为 HIGH，
+      // efforts 必须保留完整档位否则 requireSupportedEffort 在用户选 xhigh/max 时会报错。
       const targetEffortLevel = (effort === "ultra" && (engine === "omp" || engine === "pi")) ? "max" : effort;
+      const efforts = ["low", "medium", "high", "xhigh", "max"];
       const patchModel = (m: PiFamilyModelItem): PiFamilyModelItem => {
         const updated: PiFamilyModelItem = {
           ...m,
@@ -1455,7 +1481,7 @@ export async function updatePiFamilyModelEffort(
           thinking: {
             mode,
             defaultLevel: targetEffortLevel,
-            efforts: ["low", "medium", "high", "xhigh", "max"],
+            efforts,
           },
         };
         if (enable1M) {
@@ -1472,7 +1498,7 @@ export async function updatePiFamilyModelEffort(
           return patchModel(m);
         }
         if ("thinking" in m && m.thinking !== undefined) {
-          return { ...m, thinking: normalizeThinking(m.thinking) };
+          return { ...m, thinking: normalizeThinking(m.thinking, resolvedApi, m.id) };
         }
         return m;
       });
@@ -1483,11 +1509,9 @@ export async function updatePiFamilyModelEffort(
 
       const patch: PiFamilyProviderPatch = {
         name: existing.name || channel.name || channel.id,
-        baseUrl: existing.baseUrl || channel.baseUrl || "",
+        baseUrl: normalizePiFamilyBaseUrl(existing.baseUrl || channel.baseUrl || "", resolvedApi),
         apiKey: existing.apiKey || channel.apiKey || "",
-        api: isPiFamilyApiProtocol(existing.api || channel.api || "")
-          ? ((existing.api || channel.api) as PiFamilyApiProtocol)
-          : DEFAULT_PI_FAMILY_API,
+        api: resolvedApi,
         models: updatedModels,
       };
 

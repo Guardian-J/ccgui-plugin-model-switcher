@@ -52,7 +52,7 @@ export function ChannelForm({
           value={channelForm.baseUrl}
           readOnly={isReadOnly}
           onChange={(e) => onFormChange({ ...channelForm, baseUrl: e.target.value })}
-          placeholder="Base URL"
+          placeholder={showProtocol && channelForm.api === "google-generative-ai" ? "https://generativelanguage.googleapis.com/v1beta" : "Base URL"}
           className="ms-field"
         />
       </label>

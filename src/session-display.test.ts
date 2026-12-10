@@ -75,6 +75,24 @@ describe("readSessionDisplay 模型解析与发送守卫", () => {
     expect(display?.selectedModel).toBe("claude-opus-4-1");
     expect(display && isModelRequiredBlocked(display, display.selectedModel)).toBe(false);
   });
+
+  it("已有 omp 会话切换渠道后忽略旧插件渠道前缀的历史模型", () => {
+    setActiveSession({
+      engine: "omp",
+      sessionId: "s-existing",
+      workspacePath: "/ws",
+    });
+    const display = readWithHost({
+      value: "omp",
+      models: {},
+      selectedChannels: { omp: "plugin_model-switcher_chB" },
+      lastUsedModel: "plugin_model-switcher_chA/gemini-3-pro",
+      onChange: () => {},
+      onModelChange: () => {},
+    });
+    expect(display?.selectedProviderId).toBe("plugin_model-switcher_chB");
+    expect(display?.selectedModel).toBe("");
+  });
 });
 
 describe("withSessionDisplay 按默认模型前缀恢复渠道", () => {

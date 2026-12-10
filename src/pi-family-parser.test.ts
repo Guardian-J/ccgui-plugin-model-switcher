@@ -490,5 +490,36 @@ describe('pi-family-parser', () => {
       const m1 = (JSON.parse(next) as { providers: { p1: { models: Array<{ id: string }> } } }).providers.p1.models.find((m) => m.id === 'm1');
       expect(m1).toEqual({ id: 'm1', reasoning: true });
     });
+
+  describe('google-generative-ai 协议 thinking 规范化', () => {
+    it('切换协议为 google-generative-ai 时自动将旧 thinking.mode 按模型版本对齐为 google-level / budget', () => {
+      const initial = `providers:
+  my-google:
+    name: "Google Relay"
+    baseUrl: "https://proxy.example.com/v1beta"
+    api: openai-completions
+    auth: apiKey
+    apiKey: "sk-test"
+    models:
+      - id: "gemini-3-pro"
+        reasoning: true
+        thinking: {"mode":"effort","defaultLevel":"high","efforts":["low","medium","high","xhigh","max"]}
+      - id: "gemini-2.5-pro"
+        reasoning: true
+        thinking: {"mode":"anthropic-adaptive","defaultLevel":"high","efforts":["low","medium","high","xhigh","max"]}
+`;
+      const next = upsertPiFamilyProviderText(initial, 'yaml', 'my-google', {
+        name: 'Google Relay',
+        baseUrl: 'https://proxy.example.com/v1beta',
+        apiKey: 'sk-test',
+        api: 'google-generative-ai',
+      });
+      const parsed = parsePiFamilyProviders(next, 'yaml');
+      const m3 = parsed['my-google'].models.find((m) => m.id === 'gemini-3-pro');
+      const m25 = parsed['my-google'].models.find((m) => m.id === 'gemini-2.5-pro');
+      expect(m3?.thinking).toMatchObject({ mode: 'google-level' });
+      expect(m25?.thinking).toMatchObject({ mode: 'budget' });
+    });
+  });
   });
 });

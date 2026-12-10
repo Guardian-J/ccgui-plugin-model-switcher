@@ -16,15 +16,24 @@ interface ProviderModelList {
 
 function normalizeModelIds(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
-  return value.map(item => typeof item === "string" ? item :
-    item && typeof item === "object" && typeof (item as { id?: unknown }).id === "string"
-      ? (item as { id: string }).id : "").filter(Boolean);
+  return value.map(item => {
+    if (typeof item === "string") return item.replace(/^models\//i, "");
+    if (item && typeof item === "object") {
+      const obj = item as { id?: unknown; name?: unknown };
+      if (typeof obj.id === "string" && obj.id.trim()) return obj.id.trim();
+      if (typeof obj.name === "string" && /^models\/.+/i.test(obj.name.trim())) {
+        return obj.name.trim().replace(/^models\//i, "");
+      }
+    }
+    return "";
+  }).filter(Boolean);
 }
 
 export async function fetchProviderModelEntries(
   ctx: PluginContext,
   baseUrl: string,
   apiKey: string,
+  api?: string,
 ): Promise<unknown[]> {
   const trimmedUrl = baseUrl.trim().replace(/\/+$/, "");
   if (!trimmedUrl) {
@@ -52,18 +61,22 @@ export async function fetchProviderModelEntries(
   }
   if (isRemoteHost()) return [];
 
-  // 2. 降级方案：依次尝试常见的 OpenAI 兼容模型端点。
-  const targetUrls = trimmedUrl.endsWith("/models") || trimmedUrl.endsWith("/v1/models")
+  // 2. 降级方案：依次尝试常见的 OpenAI / Google 兼容模型端点。
+  const isGoogleBase = api === "google-generative-ai" || /generativelanguage\.googleapis\.com/i.test(trimmedUrl);
+  const targetUrls = trimmedUrl.endsWith("/models") || trimmedUrl.endsWith("/v1/models") || trimmedUrl.endsWith("/v1beta/models")
     ? [trimmedUrl]
-    : [`${trimmedUrl}/v1/models`, `${trimmedUrl}/models`];
-
+    : trimmedUrl.endsWith("/v1beta") || trimmedUrl.endsWith("/v1")
+      ? [`${trimmedUrl}/models`]
+      : isGoogleBase
+        ? [`${trimmedUrl}/v1beta/models`, `${trimmedUrl}/models`]
+        : [`${trimmedUrl}/v1/models`, `${trimmedUrl}/models`, `${trimmedUrl}/v1beta/models`];
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
   if (apiKey.trim()) {
     headers.Authorization = `Bearer ${apiKey.trim()}`;
+    headers["x-goog-api-key"] = apiKey.trim();
   }
-
   let rawBody = "";
   let lastError: unknown;
 
@@ -113,8 +126,9 @@ export async function fetchModelsFromProvider(
   ctx: PluginContext,
   baseUrl: string,
   apiKey: string,
+  api?: string,
 ): Promise<string[]> {
-  const entries = await fetchProviderModelEntries(ctx, baseUrl, apiKey);
+  const entries = await fetchProviderModelEntries(ctx, baseUrl, apiKey, api);
   const byId = normalizeModelIds(entries);
   if (byId.length > 0) return Array.from(new Set(byId));
   // Ollama /api/tags 等只返回 name 的列表：id 全空时回退到 name

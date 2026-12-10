@@ -785,4 +785,41 @@ describe('getSystemEngines 并发强制刷新', () => {
         id: 'google',
       });
     });
+
+  describe('google-generative-ai 渠道配置规范化', () => {
+    it('写入 google-generative-ai 模型档位时自动补全根域名 /v1beta 并保留完整 efforts 档位', async () => {
+      let writtenText = '';
+      const initialYaml = `providers:
+  plugin_model-switcher_g1:
+    name: "Google"
+    baseUrl: "https://generativelanguage.googleapis.com"
+    api: google-generative-ai
+    auth: apiKey
+    apiKey: "AIza-test"
+    models:
+      - id: "gemini-2.5-pro"
+`;
+      vi.mocked(invokeHost).mockImplementation(async (cmd, args?: Record<string, unknown>) => {
+        if (cmd === 'pi_family_models_config_read') return { text: initialYaml, file: { format: 'yaml' } };
+        if (cmd === 'pi_family_models_config_write') {
+          writtenText = String(args?.text ?? '');
+          return {};
+        }
+        return {};
+      });
+
+      await updatePiFamilyModelEffort(
+        'omp',
+        { id: 'g1', isPlugin: true, name: 'Google', baseUrl: 'https://generativelanguage.googleapis.com', apiKey: 'AIza-test', api: 'google-generative-ai' },
+        'gemini-3-flash',
+        'xhigh',
+        false,
+      );
+
+      expect(writtenText).toContain('baseUrl: "https://generativelanguage.googleapis.com/v1beta"');
+      expect(writtenText).toContain('"mode":"google-level"');
+      expect(writtenText).toContain('"defaultLevel":"xhigh"');
+      expect(writtenText).toContain('"efforts":["low","medium","high","xhigh","max"]');
+    });
+  });
   });

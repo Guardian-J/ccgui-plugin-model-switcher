@@ -8,7 +8,7 @@ import { ProjectEngineIcon, inferModelEngine } from "./icons";
 import { CLI_DISPLAY_NAMES, prefetchSystemSnapshot, repairUnsupportedIndependentChannels, updatePiFamilyModelEffort } from "./system-bridge";
 import { DEFAULT_STATE } from "./constants";
 import { resolveSessionRecovery, useSessionDisplay, withSessionDisplay } from "./session-display";
-import { findBuiltinTriggerButton, applyChannelSelectionToHost, applyModelSelectionToHost, disposeDeferredSelections, flushDeferredSelectionsFor, getDeferredSelectionFor, normalizeEffort, repairLegacyContextSelections, subscribeDeferredSelections } from "./sync-host";
+import { findBuiltinTriggerButton, applyChannelSelectionToHost, applyModelSelectionToHost, disposeDeferredSelections, flushDeferredSelectionsFor, getDeferredSelectionFor, isHostSelectionSwitching, normalizeEffort, repairLegacyContextSelections, subscribeDeferredSelections } from "./sync-host";
 import { compactPluginModelLabel, installCompactModelLabels } from "./model-display";
 import { disposeHostTransport } from "./host-transport";
 import { withRemoteStorage } from "./remote-storage";
@@ -51,13 +51,12 @@ export default function activate(ctx: PluginContext): Disposer {
     .then((saved) => {
       if (!alive) return;
       stateStore.hydrate(saved ? { ...DEFAULT_STATE, ...saved } : null);
-      if (saved?.enableTheme !== false) void themeManager.init();
+      if (saved?.enableTheme === true) void themeManager.init();
     })
     .catch((err) => {
       console.warn("[model-switcher] 读取配置失败:", err);
       if (!alive) return;
       stateStore.hydrate(null);
-      void themeManager.init();
     });
 
   function useCurrentState(): PluginState {
@@ -151,7 +150,7 @@ export default function activate(ctx: PluginContext): Disposer {
 
     // 新建会话：模型带 plugin_ 前缀时渠道必须是这个插件渠道。宿主发送读的是
     // providers[engine]（全局渠道），与模型不一致就会把渠道 A 的模型发给渠道 B。
-    const alignKey = sessionDisplay && !sessionDisplay.sessionId &&
+    const alignKey = !open && !isHostSelectionSwitching() && sessionDisplay && !sessionDisplay.sessionId &&
       state.activeChannelType === "plugin" && state.selectedProviderId &&
       state.selectedProviderId !== sessionDisplay.selectedProviderId
       ? `${sessionDisplay.stableKey}|${state.selectedProviderId}`

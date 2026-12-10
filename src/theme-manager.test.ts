@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { DEFAULT_STATE } from "./constants";
 import type { PluginContext } from "./ccgui-plugin";
 import { GuiThemeManager, type GuiThemeConfig } from "./theme-manager";
 
@@ -53,5 +54,9 @@ describe("GuiThemeManager 生命周期", () => {
     expect(host.set).toHaveBeenCalledWith("theme_config", expect.objectContaining({
       customCss: ".theme-test { color: red; }",
     }));
+  });
+
+  it("插件主题默认关闭", () => {
+    expect(DEFAULT_STATE.enableTheme).toBe(false);
   });
 });

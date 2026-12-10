@@ -9,6 +9,7 @@ import {
   repairLegacyHostModel,
   type HostCliMenuProps,
   type HostChatStore,
+  type HostChatStoreState,
 } from "./sync-host";
 import type { CliEngineId, EffortLevel, PluginState } from "./types";
 import { independentChannelError, isPluginProviderId, pluginProviderId, qualifyEngineModel, stripPluginProviderPrefix } from "./system-bridge";
@@ -37,7 +38,20 @@ export function readSessionDisplay(
   const host = preloaded?.host !== undefined
     ? preloaded.host
     : getHostCliMenuProps(anchor, { includeLastUsed: false, triggerButton: btn });
-  const session = host?.session !== undefined ? host.session : getHostSession();
+  let storeState: HostChatStoreState | null = null;
+  try {
+    if (btn) {
+      const store = findHostChatStoreForTrigger(btn);
+      if (store) {
+        storeState = store.getState();
+      }
+    }
+  } catch {
+    // 读取失败时降级
+  }
+  const session = storeState && storeState.active !== undefined
+    ? storeState.active
+    : (host?.session !== undefined ? host.session : getHostSession());
   const engine = session?.engine || host?.value;
   if (!engine) return null;
   // The host has already resolved tab override -> runtime/history -> engine default.
@@ -48,52 +62,62 @@ export function readSessionDisplay(
   let sessionActiveEffort: EffortLevel | undefined;
   let sessionActiveModel: string | undefined;
   let tabActiveModel: string | undefined;
+  let hasLiveTab = false;
   let engineDefaultModel: string | undefined;
+  let hasLiveStoreModels = false;
+  let storeProvider = "";
   let sessionContextWindow: number | undefined;
   // 从 store / bySession 读取真实状态
-  try {
-    if (btn) {
-      const store = findHostChatStoreForTrigger(btn);
-      if (store) {
-        const state = store.getState();
-        if (state.active && state.active.engine === engine && state.active.model) {
-          tabActiveModel = state.active.model.trim();
+  if (storeState) {
+    if (storeState.active && storeState.active.engine === engine) {
+      hasLiveTab = true;
+      if (storeState.active.model) {
+        tabActiveModel = storeState.active.model.trim();
+      }
+      if (!session?.sessionId && typeof storeState.active.provider === "string" && storeState.active.provider.trim()) {
+        selectedProviderId = storeState.active.provider.trim();
+      }
+    }
+    if (storeState.models && typeof storeState.models === "object") {
+      hasLiveStoreModels = true;
+      const rawDefaultModel = storeState.models[engine];
+      if (typeof rawDefaultModel === "string" && rawDefaultModel.trim()) {
+        engineDefaultModel = rawDefaultModel.trim();
+      }
+    }
+    if (storeState.providers && typeof storeState.providers === "object") {
+      const rawStoreProvider = storeState.providers[engine];
+      if (typeof rawStoreProvider === "string" && rawStoreProvider.trim()) {
+        storeProvider = rawStoreProvider.trim();
+      }
+    }
+    if (session?.sessionId) {
+      const sessionKey = `${engine}/${session.sessionId}`;
+      const bySessionState = storeState.bySession?.[sessionKey];
+      if (bySessionState && typeof bySessionState === "object") {
+        const sessionRecord = bySessionState as Record<string, unknown>;
+        const rawProvider = sessionRecord.activeProvider;
+        if (typeof rawProvider === "string") {
+          selectedProviderId = rawProvider;
         }
-        const rawDefaultModel = state.models?.[engine];
-        if (typeof rawDefaultModel === "string" && rawDefaultModel.trim()) {
-          engineDefaultModel = rawDefaultModel.trim();
+        const rawEffort = sessionRecord.activeEffort;
+        if (typeof rawEffort === "string") {
+          sessionActiveEffort = normalizeEffort(rawEffort);
         }
-        if (session?.sessionId) {
-          const sessionKey = `${engine}/${session.sessionId}`;
-          const bySessionState = state.bySession?.[sessionKey];
-          if (bySessionState && typeof bySessionState === "object") {
-            const sessionRecord = bySessionState as Record<string, unknown>;
-            const rawProvider = sessionRecord.activeProvider;
-            if (typeof rawProvider === "string") {
-              selectedProviderId = rawProvider;
-            }
-            const rawEffort = sessionRecord.activeEffort;
-            if (typeof rawEffort === "string") {
-              sessionActiveEffort = normalizeEffort(rawEffort);
-            }
-            const rawModel = sessionRecord.activeModel;
-            if (typeof rawModel === "string" && rawModel.trim()) {
-              sessionActiveModel = rawModel.trim();
-            }
-            const usage = sessionRecord.usage;
-            if (usage && typeof usage === "object") {
-              const u = usage as Record<string, unknown>;
-              const cw = u.model_context_window ?? u.context_window ?? u.contextWindow;
-              if (typeof cw === "number" && cw > 0) {
-                sessionContextWindow = cw;
-              }
-            }
+        const rawModel = sessionRecord.activeModel;
+        if (typeof rawModel === "string" && rawModel.trim()) {
+          sessionActiveModel = rawModel.trim();
+        }
+        const usage = sessionRecord.usage;
+        if (usage && typeof usage === "object") {
+          const u = usage as Record<string, unknown>;
+          const cw = u.model_context_window ?? u.context_window ?? u.contextWindow;
+          if (typeof cw === "number" && cw > 0) {
+            sessionContextWindow = cw;
           }
         }
       }
     }
-  } catch {
-    // 读取失败时降级
   }
 
   // 模型解析优先级（与宿主 useTabModelDisplay / resolveSessionModel 对齐）：
@@ -107,35 +131,6 @@ export function readSessionDisplay(
   // resolveSessionModel 正是用它兜底。只认 active.model 会把"已选模型"
   // 误判成未选择，发送守卫因此永远拦截首条消息。
   // 但连活动页签都没有（session === null）时保持原语义：不把引擎默认当作已选。
-  const explicitModel = session?.model || tabActiveModel;
-  let lastUsedModel = host?.lastUsedModel;
-  let lastUsedEffort = host?.lastUsedEffort;
-  if (
-    session?.sessionId &&
-    ((!explicitModel && !sessionActiveModel && !matchingHost?.models?.[engine] && !lastUsedModel) ||
-      (!sessionActiveEffort && !session?.effort && !matchingHost?.efforts?.[engine] && !lastUsedEffort))
-  ) {
-    const timelineUsed = getTimelineLastUsed();
-    if (timelineUsed) {
-      if (!lastUsedModel) lastUsedModel = timelineUsed.lastUsedModel;
-      if (!lastUsedEffort) lastUsedEffort = timelineUsed.lastUsedEffort;
-    }
-  }
-  const isNewSession = !session?.sessionId && !lastUsedModel && !sessionActiveModel;
-  // 引擎默认模型只在确实存在活动页签时才算"已选"；session === null（连新会话
-  // 页签都没有）时保持原语义，不把默认模型当作已选。
-  const engineModel = session ? (matchingHost?.models?.[engine] || engineDefaultModel || "") : "";
-  const model = isNewSession
-    ? (explicitModel || engineModel)
-    : (explicitModel || sessionActiveModel || lastUsedModel || matchingHost?.models?.[engine] || engineDefaultModel || "");
-  // 档位由细到粗：会话真实 activeEffort -> 会话显式 effort -> 消息历史兜底 -> 引擎默认 -> 默认
-  const effort = (
-    sessionActiveEffort ||
-    (session?.effort as EffortLevel) ||
-    lastUsedEffort ||
-    (matchingHost?.efforts?.[engine] as EffortLevel) ||
-    "high"
-  );
   if (!selectedProviderId) {
     const localStorageSession = getHostSession();
     // localStorage 的 activeSession 可能是别的页签延迟写入的记录：只认同一个会话的 provider
@@ -149,12 +144,54 @@ export function readSessionDisplay(
     // 可能是早已废弃的历史值；只有旧宿主才认这份会话级绑定
     const legacyBinding = host?.onChannelChange ? session?.provider : undefined;
     selectedProviderId = (
+      (!session?.sessionId ? storeProvider : "") ||
       (sameStoredSession ? localStorageSession?.provider : undefined) ||
       legacyBinding ||
+      storeProvider ||
       matchingHost?.selectedChannels?.[engine] ||
       ""
     );
   }
+  const explicitModel = hasLiveTab ? tabActiveModel : session?.model;
+  let lastUsedModel = host?.lastUsedModel;
+  let lastUsedEffort = host?.lastUsedEffort;
+  if (
+    session?.sessionId &&
+    ((!explicitModel && !sessionActiveModel && !(hasLiveStoreModels ? engineDefaultModel : matchingHost?.models?.[engine]) && !lastUsedModel) ||
+      (!sessionActiveEffort && !session?.effort && !matchingHost?.efforts?.[engine] && !lastUsedEffort))
+  ) {
+    const timelineUsed = getTimelineLastUsed();
+    if (timelineUsed) {
+      if (!lastUsedModel) lastUsedModel = timelineUsed.lastUsedModel;
+      if (!lastUsedEffort) lastUsedEffort = timelineUsed.lastUsedEffort;
+    }
+  }
+  // omp/pi 切换渠道并清空模型后，历史消息里的旧插件渠道前缀模型不能再回填到新渠道上
+  if ((engine === "omp" || engine === "pi") && selectedProviderId && lastUsedModel) {
+    const slashIdx = lastUsedModel.indexOf("/");
+    if (slashIdx > 0) {
+      const prefix = lastUsedModel.slice(0, slashIdx);
+      if (isPluginProviderId(prefix) && prefix !== selectedProviderId) {
+        lastUsedModel = undefined;
+      }
+    }
+  }
+  const isNewSession = !session?.sessionId && !lastUsedModel && !sessionActiveModel;
+  // 引擎默认模型只在确实存在活动页签时才算"已选"；优先读实时 store，避免 React props 滞后回读旧值。
+  const engineModel = session
+    ? (hasLiveStoreModels ? (engineDefaultModel || "") : (matchingHost?.models?.[engine] || engineDefaultModel || ""))
+    : "";
+  const model = isNewSession
+    ? (explicitModel || engineModel)
+    : (explicitModel || sessionActiveModel || lastUsedModel || engineModel || "");
+  // 档位由细到粗：会话真实 activeEffort -> 会话显式 effort -> 消息历史兜底 -> 引擎默认 -> 默认
+  const effort = (
+    sessionActiveEffort ||
+    (session?.effort as EffortLevel) ||
+    lastUsedEffort ||
+    (matchingHost?.efforts?.[engine] as EffortLevel) ||
+    "high"
+  );
 
   return {
     // Selection updates must not remount a flyout whose host/storage writes are still in flight.

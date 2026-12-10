@@ -99,11 +99,33 @@ export function parseStructuredValue(val: unknown): unknown {
   return cur;
 }
 
-export function normalizeThinking(val: unknown): Record<string, unknown> {
+export function resolvePiFamilyThinkingMode(api: PiFamilyApiProtocol, modelId = ""): string {
+  if (api === "anthropic-messages") return "anthropic-adaptive";
+  if (api === "google-generative-ai") {
+    return /gemini-(?:[3-9]|[1-9]\d+)/i.test(modelId) ? "google-level" : "budget";
+  }
+  return "effort";
+}
+
+export function normalizeThinking(
+  val: unknown,
+  api?: PiFamilyApiProtocol,
+  modelId?: string,
+): Record<string, unknown> {
   const structured = parseStructuredValue(val);
+  const fallbackMode = api ? resolvePiFamilyThinkingMode(api, modelId) : "anthropic-adaptive";
   if (structured && typeof structured === "object" && !Array.isArray(structured)) {
     const obj = structured as Record<string, unknown>;
-    const mode = typeof obj.mode === "string" ? obj.mode : "anthropic-adaptive";
+    let mode = typeof obj.mode === "string" ? obj.mode : fallbackMode;
+    if (api === "google-generative-ai") {
+      mode = resolvePiFamilyThinkingMode(api, modelId);
+    } else if (api === "openai-completions" || api === "openai-responses") {
+      mode = "effort";
+    } else if (api === "anthropic-messages") {
+      if (mode !== "anthropic-adaptive" && mode !== "anthropic-budget-effort" && mode !== "budget") {
+        mode = "anthropic-adaptive";
+      }
+    }
     const defaultLevel = typeof obj.defaultLevel === "string" ? obj.defaultLevel : "max";
     const efforts = Array.isArray(obj.efforts) && obj.efforts.length > 0
       ? obj.efforts
@@ -111,7 +133,7 @@ export function normalizeThinking(val: unknown): Record<string, unknown> {
     return { ...obj, mode, defaultLevel, efforts };
   }
   return {
-    mode: "anthropic-adaptive",
+    mode: fallbackMode,
     defaultLevel: "max",
     efforts: ["low", "medium", "high", "xhigh", "max"],
   };
@@ -356,7 +378,7 @@ function mergePiFamilyModels(
       merged = prev ? { ...prev, ...item, id } : { ...item, id };
     }
     if ("thinking" in merged && merged.thinking !== undefined) {
-      merged.thinking = normalizeThinking(merged.thinking);
+      merged.thinking = normalizeThinking(merged.thinking, patch.api, merged.id);
     }
     result.push(merged);
   };
@@ -512,7 +534,7 @@ function renderYamlProviderLines(
       for (const [key, val] of Object.entries(m)) {
         if (key === "id") continue;
         if (key === "thinking") {
-          const thinkingObj = normalizeThinking(val);
+          const thinkingObj = normalizeThinking(val, patch.api, m.id);
           lines.push(`${pPad}thinking: ${JSON.stringify(thinkingObj)}`);
         } else if (typeof val === "boolean" || typeof val === "number") {
           lines.push(`${pPad}${key}: ${val}`);

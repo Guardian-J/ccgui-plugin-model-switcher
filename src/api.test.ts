@@ -188,5 +188,36 @@ describe('api', () => {
         })
       );
     });
+
+    it('google-generative-ai 协议应优先探测 /v1beta/models 并剥离 models/ 前缀', async () => {
+      const { invokeHost } = await import('./host-transport');
+      vi.mocked(invokeHost).mockRejectedValueOnce(new Error('host probe failed'));
+      const bridgeInvoke = vi.fn().mockResolvedValueOnce({
+        status: 200,
+        body: JSON.stringify({
+          models: [
+            { name: 'models/gemini-2.5-pro' },
+            { name: 'models/gemini-3-flash-preview' },
+          ],
+        }),
+      });
+      mockCtx.bridge = { invoke: bridgeInvoke } as unknown as PluginContext['bridge'];
+
+      const result = await fetchModelsFromProvider(
+        mockCtx,
+        'https://proxy.example.com',
+        'AIza-test-key',
+        'google-generative-ai',
+      );
+
+      expect(result).toEqual(['gemini-2.5-pro', 'gemini-3-flash-preview']);
+      expect(bridgeInvoke).toHaveBeenCalledWith(
+        'plugin_http_request',
+        expect.objectContaining({
+          url: 'https://proxy.example.com/v1beta/models',
+          headers: expect.objectContaining({ 'x-goog-api-key': 'AIza-test-key' }),
+        }),
+      );
+    });
   });
 });
