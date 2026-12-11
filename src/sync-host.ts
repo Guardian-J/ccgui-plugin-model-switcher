@@ -1412,7 +1412,8 @@ export async function applyModelSelectionToHost(params: {
   const callbacks = getHostCliMenuProps(params.anchor);
   const store = findHostChatStore(params.anchor);
   const actions = findHostStoreActions(params.anchor);
-  const active = callbacks?.session !== undefined ? callbacks.session : (store?.getState().active ?? getHostSession());
+  const storeActive = store?.getState().active;
+  const active = storeActive !== undefined ? storeActive : (callbacks?.session !== undefined ? callbacks.session : getHostSession());
   const liveSession = active?.sessionId ? findHostSessionState(params.anchor) : null;
   const { streaming: sessionStreaming, source: streamingSource } = detectSessionStreaming(
     store, engine, active, liveSession, callbacks?.streaming,
@@ -1455,10 +1456,12 @@ export async function applyModelSelectionToHost(params: {
     if (callbacks?.value !== engine && switched && switched.engine !== engine) {
       throw new Error("当前会话未切换到目标 CLI，请等待当前请求结束后重试");
     }
+    const latestStoreActive = store?.getState().active;
+    const effectiveActive: HostSession | null = latestStoreActive !== undefined ? (latestStoreActive ?? null) : active;
     // 引擎切换后才写 localStorage：syncLocalStorage 只认 engine 已对齐的会话，
     // 放在切换之前会让跨 CLI 切换的 model/effort 被整段跳过。
     if (effectiveHostEffort) syncLocalStorage(engine, finalModel, effectiveHostEffort);
-    else syncLocalStorage(engine, finalModel, active?.effort || "");
+    else syncLocalStorage(engine, finalModel, effectiveActive?.effort || "");
     // 模型切换：仅当调用方显式传入 model 时才更新模型（undefined 代表只改档位，不动当前模型）
     if (finalModel !== undefined) {
       const storeSetModel = store?.getState().setModel;
@@ -1476,16 +1479,16 @@ export async function applyModelSelectionToHost(params: {
       } else if (callbacks?.onModelChange) {
         callbacks.onModelChange(engine, finalModel);
       }
-      await patchHostSessionModel(store, engine, finalModel, active, liveSession, sessionStreaming, calledStoreSetModel);
+      await patchHostSessionModel(store, engine, finalModel, effectiveActive, liveSession, sessionStreaming, calledStoreSetModel);
       // 生成中的选择统一压到本轮结束：这一轮跑的是旧值，宿主 done 盖戳与
       // refreshSessions 都读会话内存/session_models/session_efforts，
       // 提前写内存或数据库都会把显示和这一轮的历史元信息改错。
-      if (sessionStreaming && active?.sessionId) {
+      if (sessionStreaming && effectiveActive?.sessionId) {
         deferSessionSelectionUntilIdle({
           store: store ?? undefined,
           ctx: params.ctx,
           engine,
-          session: active,
+          session: effectiveActive,
           model: finalModel,
         });
       }
@@ -1493,7 +1496,7 @@ export async function applyModelSelectionToHost(params: {
     // 档位处理：新会话与已有会话全链路对齐与持久化
     if (effectiveHostEffort) {
       console.warn(`[model-switcher] 同步生效推理强度: ${engine} -> ${effectiveHostEffort}${effort !== effectiveHostEffort ? ` (原始请求: ${effort})` : ""}`);
-      if (sessionStreaming && active?.sessionId) {
+      if (sessionStreaming && effectiveActive?.sessionId) {
         // 本轮正在生成：只记住选择，等这一轮结束后再落到 activeEffort。
         // 生成中改写会让宿主 done 时给这一轮消息盖戳的档位变成新值
         // （engine-events.ts stampedEffort 读 activeEffort），历史元信息就显示错了。
@@ -1502,7 +1505,7 @@ export async function applyModelSelectionToHost(params: {
           store: store ?? undefined,
           ctx: params.ctx,
           engine,
-          session: active,
+          session: effectiveActive,
           effort: effectiveHostEffort,
         });
         patched = true;
@@ -1523,7 +1526,7 @@ export async function applyModelSelectionToHost(params: {
         } else if (callbacks?.onEffortChange) {
           callbacks.onEffortChange(engine, effectiveHostEffort);
         }
-        patched = await patchSessionEffort(params.ctx, store, engine, effectiveHostEffort, active, liveSession, calledStoreSetEffort);
+        patched = await patchSessionEffort(params.ctx, store, engine, effectiveHostEffort, effectiveActive, liveSession, calledStoreSetEffort);
       }
     }
   } catch (err) {

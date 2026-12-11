@@ -66,6 +66,7 @@ export function readSessionDisplay(
   let engineDefaultModel: string | undefined;
   let hasLiveStoreModels = false;
   let storeProvider = "";
+  let hasExplicitTabProvider = false;
   let sessionContextWindow: number | undefined;
   // 从 store / bySession 读取真实状态
   if (storeState) {
@@ -76,6 +77,7 @@ export function readSessionDisplay(
       }
       if (!session?.sessionId && typeof storeState.active.provider === "string" && storeState.active.provider.trim()) {
         selectedProviderId = storeState.active.provider.trim();
+        hasExplicitTabProvider = true;
       }
     }
     if (storeState.models && typeof storeState.models === "object") {
@@ -178,13 +180,24 @@ export function readSessionDisplay(
   }
   const isNewSession = !session?.sessionId && !lastUsedModel && !sessionActiveModel;
   // 引擎默认模型只在确实存在活动页签时才算"已选"；优先读实时 store，避免 React props 滞后回读旧值。
-  const engineModel = session
+  let engineModel = session
     ? (hasLiveStoreModels ? (engineDefaultModel || "") : (matchingHost?.models?.[engine] || engineDefaultModel || ""))
     : "";
+  // 新建 omp/pi 页签显式切到目标渠道并清空模型后，宿主 useEngineModels.pinModels 可能
+  // 立刻把目录首个旧插件渠道模型回填进 store.models[engine]；页签已有显式 provider 且
+  // tabActiveModel 为空时，不得用异渠道的 plugin_ 默认模型反向把渠道拉回旧渠道。
+  if ((engine === "omp" || engine === "pi") && hasExplicitTabProvider && !explicitModel && selectedProviderId && engineModel) {
+    const slashIdx = engineModel.indexOf("/");
+    if (slashIdx > 0) {
+      const prefix = engineModel.slice(0, slashIdx);
+      if (isPluginProviderId(prefix) && prefix !== selectedProviderId) {
+        engineModel = "";
+      }
+    }
+  }
   const model = isNewSession
     ? (explicitModel || engineModel)
     : (explicitModel || sessionActiveModel || lastUsedModel || engineModel || "");
-  // 档位由细到粗：会话真实 activeEffort -> 会话显式 effort -> 消息历史兜底 -> 引擎默认 -> 默认
   const effort = (
     sessionActiveEffort ||
     (session?.effort as EffortLevel) ||

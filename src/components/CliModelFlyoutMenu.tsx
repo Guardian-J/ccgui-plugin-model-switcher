@@ -136,8 +136,17 @@ export function CliModelFlyoutMenu({
   const [loadingChannels, setLoadingChannels] = useState(true);
   const [switching, setSwitching] = useState(false);
   const selectionPending = useRef(false);
+  type QueuedModelSelection = {
+    engine: CliEngineId;
+    providerId: string;
+    modelId: string;
+  };
+  const queuedModelRef = useRef<QueuedModelSelection | null>(null);
+  const [queueDrainTick, setQueueDrainTick] = useState(0);
+  const latestStateRef = useRef(state);
+  latestStateRef.current = state;
   const committedSelection = useRef<{
-    sessionKey: string;
+    stableKey: string;
     effort: EffortLevel;
     model?: string;
     channel?: {
@@ -172,10 +181,11 @@ export function CliModelFlyoutMenu({
 
   useEffect(() => {
     if (!sessionDisplay || selectionPending.current) return;
-    if (committedSelection.current && committedSelection.current.sessionKey !== sessionDisplay.sessionKey) {
+    if (committedSelection.current && committedSelection.current.stableKey !== sessionDisplay.stableKey) {
       committedSelection.current = null;
     }
     if (sessionDisplay.selectedCli !== activeEngine) {
+      queuedModelRef.current = null;
       modelRequest.current++;
       setFetchingModels(false);
       setLoadingChannels(true);
@@ -184,8 +194,8 @@ export function CliModelFlyoutMenu({
     setState(prev => {
       const next = withSessionDisplay(prev, sessionDisplay);
       const pinned = committedSelection.current;
-      // 宿主 displayEfforts/models 刷新滞后时，不要把刚写入的 effort/model 盖回旧值
-      if (pinned && pinned.sessionKey === sessionDisplay.sessionKey) {
+      // 宿主 displayEfforts/models 刷新滞后时，不要把刚写入的 effort/model/channel 盖回旧值
+      if (pinned && pinned.stableKey === sessionDisplay.stableKey) {
         return {
           ...next,
           effort: pinned.effort,
@@ -634,13 +644,14 @@ export function CliModelFlyoutMenu({
     (engines.find((engine) => engine.id === activeEngine)?.disabled ? "当前 CLI 不可用" : null) ||
     modelSelectionError(activeEngine, model, compatibilityFor(model));
   const commitSelection = async (nextState: PluginState, options?: { silent?: boolean }) => {
-    if (busy || fetchingModels || selectionPending.current) return false;
+    if (busy || selectionPending.current) return false;
     const targetModel = (nextState.selectedModel || "").trim();
     const hostModel = qualifyEngineModel(activeEngine, activeChannel, targetModel);
     const error = (activeChannel && !nativeActive ? independentChannelError(activeEngine) : null) ||
       selectionError(targetModel) || (hostModel ? selectionError(hostModel) : null);
     if (error) { setStatusMsg(error); return false; }
     const prevState = state;
+    const prevCommitted = committedSelection.current;
     const guardSession = captureHostSessionGuard(activeEngine, true, triggerRef?.current);
     const isSilent = options?.silent ?? false;
     selectionPending.current = true;
@@ -648,7 +659,29 @@ export function CliModelFlyoutMenu({
     if (!isSilent) setSwitching(true);
     const cleanModel = displayEngineModel(activeEngine, activeChannel, hostModel);
     const optimisticState = { ...nextState, selectedCli: activeEngine, selectedModel: cleanModel };
-    setState(optimisticState);
+    const nextStableKey = sessionDisplay
+      ? JSON.stringify([activeEngine, sessionDisplay.sessionId, sessionDisplay.workspacePath])
+      : null;
+    if (nextStableKey) {
+      committedSelection.current = {
+        stableKey: nextStableKey,
+        effort: optimisticState.effort,
+        model: cleanModel,
+        channel: {
+          selectedProviderId: optimisticState.selectedProviderId,
+          activeChannelType: optimisticState.activeChannelType === "plugin" ? "plugin" : "system",
+          activePluginChannelId: optimisticState.activePluginChannelId,
+          activeChannelName: optimisticState.activeChannelName,
+        },
+      };
+    }
+    setState((prev) => ({
+      ...prev,
+      ...optimisticState,
+      fetchedModels: prev.fetchedModels,
+      customModels: prev.customModels,
+      pluginChannels: prev.pluginChannels,
+    }));
     try {
       guardSession();
       if (activeChannel && targetModel) {
@@ -671,22 +704,18 @@ export function CliModelFlyoutMenu({
       const sessionError = sessionSelectionError(activeEngine, triggerRef?.current);
       if (sessionError) throw new Error(sessionError);
       guardSession();
-      const saved = { ...nextState, selectedCli: activeEngine, selectedModel: cleanModel };
-      committedSelection.current = sessionDisplay
-        ? {
-            sessionKey: JSON.stringify([activeEngine, sessionDisplay.sessionId, sessionDisplay.workspacePath, false]),
-            effort: saved.effort,
-            model: cleanModel,
-            channel: {
-              selectedProviderId: saved.selectedProviderId,
-              activeChannelType: saved.activeChannelType === "plugin" ? "plugin" : "system",
-              activePluginChannelId: saved.activePluginChannelId,
-              activeChannelName: saved.activeChannelName,
-            },
-          }
-        : null;
+      const latest = latestStateRef.current;
+      const saved: PluginState = {
+        ...latest,
+        ...nextState,
+        selectedCli: activeEngine,
+        selectedModel: cleanModel,
+        fetchedModels: latest.fetchedModels,
+        customModels: latest.customModels,
+        pluginChannels: latest.pluginChannels,
+      };
       // 对话级渠道隔离：将本次选择记录到 stableKey 下，供切换会话后恢复
-      const stableKey = sessionDisplay?.stableKey;
+      const stableKey = nextStableKey;
       const sessionChannels = (stableKey && sessionDisplay?.sessionId) ? {
         ...saved.sessionChannels,
         [stableKey]: {
@@ -702,9 +731,19 @@ export function CliModelFlyoutMenu({
       } : saved.sessionChannels;
       const savedWithSessions = { ...saved, sessionChannels };
       await onSave(savedWithSessions);
-      setState(savedWithSessions);
+      setState((prev) => {
+        const queued = queuedModelRef.current;
+        const currentProvider = savedWithSessions.selectedProviderId || currentChannelId || "";
+        const keepQueuedModel = Boolean(
+          queued && queued.engine === activeEngine && queued.providerId === currentProvider,
+        );
+        return keepQueuedModel
+          ? { ...savedWithSessions, selectedModel: prev.selectedModel }
+          : savedWithSessions;
+      });
       return true;
     } catch (e) {
+      committedSelection.current = prevCommitted;
       if (e instanceof Error && e.message === SESSION_CHANGED_MESSAGE) {
         if (activeChannel && targetModel) {
           void applyChannelSelectionToHost({
@@ -723,17 +762,47 @@ export function CliModelFlyoutMenu({
       endHostSelectionSwitch();
       selectionPending.current = false;
       if (!isSilent) setSwitching(false);
+      if (queuedModelRef.current) setQueueDrainTick((n) => n + 1);
     }
   };
 
   const handleSelectModel = async (modelId: string) => {
+    if (busy || selectionPending.current) {
+      const currentProvider = state.selectedProviderId || currentChannelId || "";
+      queuedModelRef.current = {
+        engine: activeEngine,
+        providerId: currentProvider,
+        modelId,
+      };
+      const cleanModel = displayEngineModel(activeEngine, activeChannel, modelId);
+      setState((prev) => ({ ...prev, selectedCli: activeEngine, selectedModel: cleanModel }));
+      return;
+    }
+    queuedModelRef.current = null;
     await commitSelection({ ...state, selectedCli: activeEngine, selectedModel: modelId }, { silent: true });
   };
 
+  useEffect(() => {
+    if (busy || selectionPending.current) return;
+    const queued = queuedModelRef.current;
+    if (!queued) return;
+    queuedModelRef.current = null;
+    const currentProvider = state.selectedProviderId || currentChannelId || "";
+    if (queued.engine !== activeEngine || queued.providerId !== currentProvider) return;
+    void commitSelection({ ...state, selectedCli: activeEngine, selectedModel: queued.modelId }, { silent: true });
+  }, [queueDrainTick, busy]);
   const handleEffortChange = async (effort: EffortLevel) => {
-    committedSelection.current = sessionDisplay
-      ? { sessionKey: sessionDisplay.sessionKey, effort }
-      : null;
+    if (sessionDisplay) {
+      const stableKey = JSON.stringify([activeEngine, sessionDisplay.sessionId, sessionDisplay.workspacePath]);
+      const prevPinned = committedSelection.current?.stableKey === stableKey ? committedSelection.current : null;
+      committedSelection.current = {
+        ...(prevPinned || {}),
+        stableKey,
+        effort,
+      };
+    } else {
+      committedSelection.current = null;
+    }
     return commitSelection({ ...state, effort }, { silent: true });
   };
 
@@ -864,6 +933,7 @@ export function CliModelFlyoutMenu({
     } finally {
       selectionPending.current = false;
       setSwitching(false);
+      if (queuedModelRef.current) setQueueDrainTick((n) => n + 1);
     }
   };
 
@@ -901,16 +971,22 @@ export function CliModelFlyoutMenu({
     } finally {
       selectionPending.current = false;
       setSwitching(false);
+      if (queuedModelRef.current) setQueueDrainTick((n) => n + 1);
     }
   };
 
   const handleSelectSystemProvider = async (channel: { id: string; name: string; model?: string; baseUrl?: string; apiKey?: string }) => {
-    if (busy || fetchingModels || selectionPending.current) return;
+    if (busy || selectionPending.current) return;
     const needsEngineRetarget = Boolean(sessionDisplay && !sessionDisplay.sessionId && sessionDisplay.selectedCli !== activeEngine);
     if (!needsEngineRetarget && state.activeChannelType !== "plugin" && channel.id === (state.selectedProviderId || currentChannelId)) return;
     const hostModel = qualifyEngineModel(activeEngine, channel, channel.model || "");
     const error = sessionSelectionError(activeEngine, triggerRef?.current) || (hostModel ? modelSelectionError(activeEngine, hostModel) : null);
     if (error) { setStatusMsg(error); return; }
+    if (fetchingModels) {
+      modelRequest.current++;
+      setFetchingModels(false);
+    }
+    queuedModelRef.current = null;
     const prevState = state;
     const prevChannelId = currentChannelId;
     const guardSession = captureHostSessionGuard(activeEngine, needsEngineRetarget, triggerRef?.current);
@@ -959,11 +1035,17 @@ export function CliModelFlyoutMenu({
           anchor: triggerRef?.current,
         });
       }
+      const queuedAfterSys = queuedModelRef.current as QueuedModelSelection | null;
+      const keepQueuedSys = Boolean(
+        queuedAfterSys && queuedAfterSys.engine === activeEngine && queuedAfterSys.providerId === nextState.selectedProviderId,
+      );
       committedSelection.current = sessionDisplay
         ? {
-            sessionKey: JSON.stringify([activeEngine, sessionDisplay.sessionId, sessionDisplay.workspacePath, false]),
+            stableKey: JSON.stringify([activeEngine, sessionDisplay.sessionId, sessionDisplay.workspacePath]),
             effort: nextState.effort,
-            model: nextState.selectedModel,
+            model: keepQueuedSys && queuedAfterSys
+              ? displayEngineModel(activeEngine, channel, queuedAfterSys.modelId)
+              : nextState.selectedModel,
             channel: {
               selectedProviderId: nextState.selectedProviderId,
               activeChannelType: "system",
@@ -972,8 +1054,10 @@ export function CliModelFlyoutMenu({
             },
           }
         : null;
-      const stableKey = sessionDisplay?.stableKey;
-      const sessionChannels = stableKey ? {
+      const stableKey = sessionDisplay
+        ? JSON.stringify([activeEngine, sessionDisplay.sessionId, sessionDisplay.workspacePath])
+        : undefined;
+      const sessionChannels = (stableKey && sessionDisplay?.sessionId) ? {
         ...nextState.sessionChannels,
         [stableKey]: {
           selectedCli: activeEngine,
@@ -988,10 +1072,17 @@ export function CliModelFlyoutMenu({
       } : nextState.sessionChannels;
       const savedWithSessions = { ...nextState, sessionChannels };
       await onSave(savedWithSessions);
-      setState(savedWithSessions);
+      setState((prev) => {
+        const queued = queuedModelRef.current;
+        const keepQueuedModel = Boolean(
+          queued && queued.engine === activeEngine && queued.providerId === savedWithSessions.selectedProviderId,
+        );
+        return keepQueuedModel ? { ...savedWithSessions, selectedModel: prev.selectedModel } : savedWithSessions;
+      });
       setStatusMsg(hostModel ? `已生效: ${channel.name}` : "渠道已切换，请选择模型");
       setTimeout(() => setStatusMsg(null), 2000);
     } catch (e) {
+      queuedModelRef.current = null;
       if (e instanceof Error && e.message === SESSION_CHANGED_MESSAGE) {
         setStatusMsg(e.message);
         return;
@@ -1003,17 +1094,23 @@ export function CliModelFlyoutMenu({
       endHostSelectionSwitch();
       selectionPending.current = false;
       setSwitching(false);
+      if (queuedModelRef.current) setQueueDrainTick((n) => n + 1);
     }
   };
 
   const handleSelectPluginChannel = async (channel: CustomPluginChannel) => {
-    if (busy || fetchingModels || selectionPending.current) return;
+    if (busy || selectionPending.current) return;
     const supportError = independentChannelError(activeEngine);
     if (supportError) { setStatusMsg(supportError); return; }
     const pluginChannel = { ...channel, isPlugin: true as const };
     const hostModel = qualifyEngineModel(activeEngine, pluginChannel, channel.model || "");
     const error = sessionSelectionError(activeEngine, triggerRef?.current) || (hostModel ? modelSelectionError(activeEngine, hostModel) : null);
     if (error) { setStatusMsg(error); return; }
+    if (fetchingModels) {
+      modelRequest.current++;
+      setFetchingModels(false);
+    }
+    queuedModelRef.current = null;
     const needsEngineRetarget = Boolean(sessionDisplay && !sessionDisplay.sessionId && sessionDisplay.selectedCli !== activeEngine);
     const prevState = state;
     const prevChannelId = currentChannelId;
@@ -1052,11 +1149,17 @@ export function CliModelFlyoutMenu({
           anchor: triggerRef?.current,
         });
       }
+      const queuedAfterPlugin = queuedModelRef.current as QueuedModelSelection | null;
+      const keepQueuedPlugin = Boolean(
+        queuedAfterPlugin && queuedAfterPlugin.engine === activeEngine && queuedAfterPlugin.providerId === nextState.selectedProviderId,
+      );
       committedSelection.current = sessionDisplay
         ? {
-            sessionKey: JSON.stringify([activeEngine, sessionDisplay.sessionId, sessionDisplay.workspacePath, false]),
+            stableKey: JSON.stringify([activeEngine, sessionDisplay.sessionId, sessionDisplay.workspacePath]),
             effort: nextState.effort,
-            model: nextState.selectedModel,
+            model: keepQueuedPlugin && queuedAfterPlugin
+              ? displayEngineModel(activeEngine, pluginChannel, queuedAfterPlugin.modelId)
+              : nextState.selectedModel,
             channel: {
               selectedProviderId: nextState.selectedProviderId,
               activeChannelType: "plugin",
@@ -1065,8 +1168,10 @@ export function CliModelFlyoutMenu({
             },
           }
         : null;
-      const stableKey = sessionDisplay?.stableKey;
-      const sessionChannels = stableKey ? {
+      const stableKey = sessionDisplay
+        ? JSON.stringify([activeEngine, sessionDisplay.sessionId, sessionDisplay.workspacePath])
+        : undefined;
+      const sessionChannels = (stableKey && sessionDisplay?.sessionId) ? {
         ...nextState.sessionChannels,
         [stableKey]: {
           selectedCli: activeEngine,
@@ -1081,10 +1186,17 @@ export function CliModelFlyoutMenu({
       } : nextState.sessionChannels;
       const savedWithSessions = { ...nextState, sessionChannels };
       await onSave(savedWithSessions);
-      setState(savedWithSessions);
+      setState((prev) => {
+        const queued = queuedModelRef.current;
+        const keepQueuedModel = Boolean(
+          queued && queued.engine === activeEngine && queued.providerId === savedWithSessions.selectedProviderId,
+        );
+        return keepQueuedModel ? { ...savedWithSessions, selectedModel: prev.selectedModel } : savedWithSessions;
+      });
       setStatusMsg(hostModel ? `已生效: ${channel.name}` : "渠道已切换，请选择模型");
       setTimeout(() => setStatusMsg(null), 2000);
     } catch (e) {
+      queuedModelRef.current = null;
       if (e instanceof Error && e.message === SESSION_CHANGED_MESSAGE) {
         setStatusMsg(e.message);
         return;
@@ -1096,6 +1208,7 @@ export function CliModelFlyoutMenu({
       endHostSelectionSwitch();
       selectionPending.current = false;
       setSwitching(false);
+      if (queuedModelRef.current) setQueueDrainTick((n) => n + 1);
     }
   };
 
@@ -1173,6 +1286,7 @@ export function CliModelFlyoutMenu({
     } finally {
       selectionPending.current = false;
       setSwitching(false);
+      if (queuedModelRef.current) setQueueDrainTick((n) => n + 1);
     }
   };
 
@@ -1290,6 +1404,7 @@ export function CliModelFlyoutMenu({
     } finally {
       selectionPending.current = false;
       setSwitching(false);
+      if (queuedModelRef.current) setQueueDrainTick((n) => n + 1);
     }
     setTimeout(() => setStatusMsg(null), 1500);
   };
@@ -1401,6 +1516,7 @@ export function CliModelFlyoutMenu({
     } finally {
       selectionPending.current = false;
       setSwitching(false);
+      if (queuedModelRef.current) setQueueDrainTick((n) => n + 1);
     }
     setTimeout(() => setStatusMsg(null), 1500);
   };
@@ -1417,6 +1533,7 @@ export function CliModelFlyoutMenu({
     if (item.disabled || busy || fetchingModels || item.id === activeEngine) return;
     const error = sessionSelectionError(item.id);
     if (error) { setStatusMsg(error); return; }
+    queuedModelRef.current = null;
     committedSelection.current = null;
     setLoadingChannels(true);
     modelRequest.current++;

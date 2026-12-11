@@ -293,7 +293,7 @@ export default function activate(ctx: PluginContext): Disposer {
 
         {open && (
           <CliModelFlyoutMenu
-            key={sessionDisplay?.sessionKey || "no-session"}
+            key={sessionDisplay ? JSON.stringify([sessionDisplay.sessionId, sessionDisplay.workspacePath]) : "no-session"}
             ctx={ctx}
             state={view}
             themeManager={themeManager}

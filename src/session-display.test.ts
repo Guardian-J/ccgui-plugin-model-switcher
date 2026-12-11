@@ -93,6 +93,46 @@ describe("readSessionDisplay 模型解析与发送守卫", () => {
     expect(display?.selectedProviderId).toBe("plugin_model-switcher_chB");
     expect(display?.selectedModel).toBe("");
   });
+
+  it("新建 omp 页签显式切到新渠道并清空模型后，忽略宿主 pinModels 回填的异渠道 plugin_ 默认模型", () => {
+    const btn = document.createElement("button");
+    (btn as unknown as Record<string, unknown>).__reactFiber$test = {
+      memoizedState: {
+        memoizedState: null,
+        next: null,
+      },
+      memoizedProps: {
+        value: "omp",
+        models: { omp: "plugin_model-switcher_chA/old-model" },
+        selectedChannels: { omp: "plugin_model-switcher_chB" },
+        onChange: () => {},
+        onModelChange: () => {},
+      },
+      return: {
+        type: Object.assign(() => null, {}),
+        memoizedState: {
+          memoizedState: {
+            getState: () => ({
+              active: { engine: "omp", sessionId: null, workspacePath: "/ws", provider: "plugin_model-switcher_chB" },
+              bySession: {},
+              models: { omp: "plugin_model-switcher_chA/old-model" },
+              providers: { omp: "plugin_model-switcher_chB" },
+            }),
+            setState: () => {},
+          },
+          next: null,
+        },
+        memoizedProps: {
+          active: { engine: "omp", sessionId: null, workspacePath: "/ws", provider: "plugin_model-switcher_chB" },
+          streaming: false,
+        },
+        return: null,
+      },
+    };
+    const display = readSessionDisplay(null, { triggerButton: btn });
+    expect(display?.selectedProviderId).toBe("plugin_model-switcher_chB");
+    expect(display?.selectedModel).toBe("");
+  });
 });
 
 describe("withSessionDisplay 按默认模型前缀恢复渠道", () => {
