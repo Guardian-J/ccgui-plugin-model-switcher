@@ -4,6 +4,8 @@ import {
   modelMetadataCacheKey,
   queryModelMetadata,
   queryProviderModelMetadata,
+  readCachedModelEffortsSync,
+  writeCachedModelMetadata,
 } from "./model-metadata";
 import type { PluginContext } from "./ccgui-plugin";
 
@@ -168,6 +170,15 @@ describe("model-metadata", () => {
       efforts: ["low", "medium", "max"],
     });
     expect(ctx.bridge.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("exposes reasoning efforts synchronously without waiting for storage persistence", async () => {
+    const ctx = createContext();
+    vi.mocked(ctx.storage.set).mockReturnValueOnce(new Promise<void>(() => {}));
+    void writeCachedModelMetadata(ctx, "provider-sync", "sync-model", {
+      efforts: ["low", "max"],
+    });
+    expect(readCachedModelEffortsSync("provider-sync", "sync-model")).toEqual(["low", "max"]);
   });
 });
 

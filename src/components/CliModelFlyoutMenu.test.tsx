@@ -267,6 +267,37 @@ describe("CliModelFlyoutMenu 单次点击选模型回归", () => {
     });
   });
 
+  it("已缓存的推理强度在模型切换首帧即覆盖默认 low~ultra", async () => {
+    const cacheKey = "ccgui.model-switcher.efforts-v1:model-metadata:plugin_model-switcher_chA:model-a1";
+    localStorage.setItem(cacheKey, JSON.stringify({ efforts: ["low", "high"], fetchedAt: Date.now() }));
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        realReact.createElement(CliModelFlyoutMenu, {
+          ctx,
+          state: makeInitialState(),
+          triggerRef: { current: null },
+          onSave: mocks.onSave,
+          onClose: vi.fn(),
+        }),
+      );
+    });
+
+    const range = container.querySelector<HTMLInputElement>('input[type="range"]');
+    expect(range?.max).toBe("1");
+    expect(container.querySelector("output")?.textContent).toBe("high");
+
+    await flushMicrotasks();
+    expect(container.querySelector<HTMLInputElement>('input[type="range"]')?.max).toBe("1");
+    localStorage.removeItem(cacheKey);
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
   it("前一次模型提交仍在 IPC 途中时快速点击另一个模型，只点一次即按最终选择落盘", async () => {
     const firstModelGate = deferred<void>();
     mocks.applyModelSelectionToHost

@@ -49,9 +49,67 @@ interface OpenRouterMatch extends ModelMetadata {
 
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/models";
 const MODEL_METADATA_TTL_MS = 24 * 60 * 60 * 1000;
+const EFFORTS_SYNC_STORAGE_PREFIX = "ccgui.model-switcher.efforts-v1:";
+const memoryEfforts = new Map<string, { efforts: EffortLevel[]; fetchedAt: number }>();
 let catalogCache: OpenRouterEntry[] | null = null;
 let catalogExpiresAt = 0;
 let catalogPromise: Promise<OpenRouterEntry[] | null> | null = null;
+
+function rememberModelEfforts(
+  providerId: string,
+  modelId: string,
+  value: unknown,
+  fetchedAt = Date.now(),
+): void {
+  const key = modelMetadataCacheKey(providerId, modelId);
+  const efforts = normalizeEffortLevels(value);
+  try {
+    if (!efforts) {
+      memoryEfforts.delete(key);
+      if (typeof localStorage !== "undefined") localStorage.removeItem(EFFORTS_SYNC_STORAGE_PREFIX + key);
+      return;
+    }
+    memoryEfforts.set(key, { efforts, fetchedAt });
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(EFFORTS_SYNC_STORAGE_PREFIX + key, JSON.stringify({ efforts, fetchedAt }));
+    }
+  } catch {
+    // 同步缓存失败时仍保留内存态，界面最多退回异步缓存读取。
+  }
+}
+
+/** 同步读取已缓存的推理强度档位，供模型切换首帧立即覆盖默认 low~ultra。 */
+export function readCachedModelEffortsSync(
+  providerId: string,
+  modelId: string,
+): readonly EffortLevel[] | undefined {
+  const key = modelMetadataCacheKey(providerId, modelId);
+  const now = Date.now();
+  const memory = memoryEfforts.get(key);
+  if (memory) {
+    if (now - memory.fetchedAt <= MODEL_METADATA_TTL_MS) return memory.efforts;
+    memoryEfforts.delete(key);
+  }
+  if (typeof localStorage === "undefined") return undefined;
+  try {
+    const raw = localStorage.getItem(EFFORTS_SYNC_STORAGE_PREFIX + key);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as { efforts?: unknown; fetchedAt?: unknown };
+    if (
+      typeof parsed.fetchedAt !== "number"
+      || now - parsed.fetchedAt > MODEL_METADATA_TTL_MS
+    ) {
+      localStorage.removeItem(EFFORTS_SYNC_STORAGE_PREFIX + key);
+      return undefined;
+    }
+    const efforts = normalizeEffortLevels(parsed.efforts);
+    if (!efforts) return undefined;
+    memoryEfforts.set(key, { efforts, fetchedAt: parsed.fetchedAt });
+    return efforts;
+  } catch {
+    return undefined;
+  }
+}
 
 export function modelMetadataCacheKey(providerId: string, modelId: string): string {
   return `model-metadata:${providerId.trim()}:${normalizeMetadataModelId(modelId)}`;
@@ -253,6 +311,7 @@ export async function readCachedModelMetadata(
       await ctx.storage.get<CachedModelMetadata>(modelMetadataCacheKey(providerId, modelId)),
     );
     if (!cached) return null;
+    rememberModelEfforts(providerId, modelId, cached.efforts, cached.fetchedAt);
     return {
       ...(cached.contextWindow !== undefined ? { contextWindow: cached.contextWindow } : {}),
       ...(cached.maxTokens !== undefined ? { maxTokens: cached.maxTokens } : {}),
@@ -274,12 +333,14 @@ export async function writeCachedModelMetadata(
   const maxTokens = positiveInteger(metadata.maxTokens);
   const efforts = normalizeEffortLevels(metadata.efforts);
   if (contextWindow === undefined && maxTokens === undefined && !efforts) return;
+  const fetchedAt = Date.now();
+  rememberModelEfforts(providerId, modelId, efforts, fetchedAt);
   try {
     await ctx.storage.set(modelMetadataCacheKey(providerId, modelId), {
       ...(contextWindow !== undefined ? { contextWindow } : {}),
       ...(maxTokens !== undefined ? { maxTokens } : {}),
       ...(efforts ? { efforts } : {}),
-      fetchedAt: Date.now(),
+      fetchedAt,
       source,
     } satisfies CachedModelMetadata);
   } catch {

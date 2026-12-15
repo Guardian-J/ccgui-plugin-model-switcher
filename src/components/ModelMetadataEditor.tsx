@@ -105,6 +105,13 @@ export function ModelMetadataEditor({
     setLoading(true);
     let attemptedRemote = false;
     let remoteHit = false;
+    let reportedEffortsKey: string | null = null;
+    const reportEfforts = (efforts?: readonly EffortLevel[]) => {
+      const key = efforts?.join(",") ?? "";
+      if (reportedEffortsKey === key) return;
+      reportedEffortsKey = key;
+      onEffortsChange?.(efforts);
+    };
     try {
       const native = findNativeModel(nativeModels, modelId);
       const effectiveProviderId = native?.provider || providerId;
@@ -112,10 +119,14 @@ export function ModelMetadataEditor({
         contextWindow: native?.contextWindow ?? undefined,
         maxTokens: native?.maxTokens ?? undefined,
       };
+      const cachedPromise = readCachedModelMetadata(ctx, effectiveProviderId, modelId).then((cached) => {
+        if (request.current === requestId && cached?.efforts?.length) reportEfforts(cached.efforts);
+        return cached;
+      });
       const [override, config, cached] = await Promise.all([
         readModelContextOverride(engine, hostModelId),
         supportsNativeConfig ? readPiFamilyModelMetadata(engine, channel, modelId) : Promise.resolve(null),
-        readCachedModelMetadata(ctx, effectiveProviderId, modelId),
+        cachedPromise,
       ]);
       let next = mergeMetadata(
         override === undefined ? undefined : { contextWindow: override },
@@ -155,6 +166,8 @@ export function ModelMetadataEditor({
             apiKey: channel.apiKey,
             modelId,
           });
+          if (request.current !== requestId) return;
+          if (providerFetched?.efforts?.length) reportEfforts(providerFetched.efforts);
         }
         // 渠道接口已提供完整上下文且带推理强度时不再问 OpenRouter；
         // 缺上下文或推理强度时继续用 OpenRouter 补齐，避免只能拿到默认 low~ultra。
@@ -171,7 +184,9 @@ export function ModelMetadataEditor({
             knownContextWindow: providerFetched?.contextWindow ?? next.contextWindow ?? nativeMetadata.contextWindow,
             force: true,
           });
+          if (request.current !== requestId) return;
           if (fetched) remoteFetched = mergeMetadata(providerFetched, fetched);
+          if (remoteFetched?.efforts?.length) reportEfforts(remoteFetched.efforts);
         }
         if (remoteFetched) {
           await writeCachedModelMetadata(ctx, effectiveProviderId, modelId, remoteFetched);
@@ -181,7 +196,7 @@ export function ModelMetadataEditor({
 
       if (request.current !== requestId) return;
       setMetadata(next);
-      onEffortsChange?.(next.efforts);
+      reportEfforts(next.efforts);
       setContextInput(formatMetadataValue(next.contextWindow));
       setMaxInput(formatMetadataValue(next.maxTokens));
       if (attemptedRemote) {

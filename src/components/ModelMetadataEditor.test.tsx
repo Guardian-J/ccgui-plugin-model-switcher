@@ -95,6 +95,12 @@ function setInput(input: HTMLInputElement, value: string) {
   input.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
 // 打开「输入查询」并直接用预填的当前模型名触发查询。
 async function triggerQuery(host: HTMLElement, name?: string) {
   await act(async () => {
@@ -317,6 +323,42 @@ describe("ModelMetadataEditor", () => {
       "model",
       expect.objectContaining({ contextWindow: 128_000, maxTokens: 8_192, efforts: ["low", "medium", "high"] }),
     );
+  });
+
+  it("渠道接口先返回推理强度时立即通知父组件，不等待 OpenRouter 补齐", async () => {
+    const openRouterGate = deferred<{ contextWindow: number; maxTokens: number; efforts: string[] }>();
+    queryProviderMetadata.mockResolvedValue({ efforts: ["low", "high"] });
+    queryMetadata.mockReturnValueOnce(openRouterGate.promise);
+    const onEffortsChange = vi.fn();
+    let host!: HTMLElement;
+    await act(async () => {
+      host = renderEditor({
+        ctx: {} as PluginContext,
+        engine: "dsh",
+        channel: { id: "provider", baseUrl: "https://api.dsh.example/v1" },
+        providerId: "provider",
+        hostModelId: "model",
+        modelId: "model",
+        nativeModels: [],
+        onStatus: vi.fn(),
+        onSaved: vi.fn(),
+        onEffortsChange,
+      }).host;
+    });
+
+    await triggerQuery(host);
+
+    expect(queryProviderMetadata).toHaveBeenCalled();
+    expect(queryMetadata).toHaveBeenCalled();
+    expect(onEffortsChange).toHaveBeenLastCalledWith(["low", "high"]);
+
+    await act(async () => {
+      openRouterGate.resolve({
+        contextWindow: 128_000,
+        maxTokens: 8_192,
+        efforts: ["low", "medium", "high"],
+      });
+    });
   });
 
   it("输入查询用指定模型名查 OpenRouter 并写入窗口参数", async () => {

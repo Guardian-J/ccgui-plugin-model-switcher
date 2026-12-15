@@ -50,6 +50,7 @@ import {
 import { fetchModelsFromProvider, loadNativeChannelModels } from "../api";
 import { invokeHost } from "../host-transport";
 import { clearChannelContextOverrides, clearModelContextOverride, writeModelContextOverride } from "../model-context-override";
+import { normalizeMetadataModelId, readCachedModelEffortsSync } from "../model-metadata";
 import {
   ProjectEngineIcon,
   RefreshIcon,
@@ -639,7 +640,21 @@ export function CliModelFlyoutMenu({
     activeChannel?.baseUrl ?? "",
     hostSelectedModel,
   ]);
-  const effortLevels = effortLevelsState?.key === effortLevelsKey ? effortLevelsState.levels : undefined;
+  const normalizedBareModel = normalizeMetadataModelId(bareSelectedModel);
+  const metadataNative = bareSelectedModel && normalizedBareModel
+    ? nativeModels.find((model) => {
+        const candidate = normalizeMetadataModelId(model.id);
+        return candidate === normalizedBareModel || candidate.endsWith(`/${normalizedBareModel}`);
+      })
+    : undefined;
+  const metadataProviderId = metadataNative?.provider
+    || (activeChannel?.isPlugin ? pluginProviderId(activeChannel.id) : activeChannel?.id ?? "");
+  const cachedEfforts = bareSelectedModel
+    ? readCachedModelEffortsSync(metadataProviderId, bareSelectedModel)
+    : undefined;
+  const effortLevels = effortLevelsState?.key === effortLevelsKey && effortLevelsState.levels?.length
+    ? effortLevelsState.levels
+    : cachedEfforts;
   const nativeIds = nativeActive ? nativeModels.map((model) => model.id) : undefined;
   const compatibilityFor = (model: string) => {
     const cleanId = model.replace(/\[1m\]$/i, "");
