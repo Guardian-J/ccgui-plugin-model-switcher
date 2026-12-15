@@ -1,9 +1,12 @@
 import type { PluginContext } from "./ccgui-plugin";
 import { fetchProviderModelEntries } from "./api";
+import { normalizeEffortLevels, type EffortLevel } from "./types";
 
 export interface ModelMetadata {
   contextWindow?: number;
   maxTokens?: number;
+  /** 模型支持的推理强度档位；缺失时界面回退默认 low~ultra。 */
+  efforts?: EffortLevel[];
 }
 
 export interface ModelMetadataQuery {
@@ -23,6 +26,10 @@ interface OpenRouterEntry {
     context_length?: unknown;
     max_completion_tokens?: unknown;
   };
+  reasoning?: unknown;
+  supported_efforts?: unknown;
+  reasoning_efforts?: unknown;
+  efforts?: unknown;
 }
 
 interface OpenRouterCatalog {
@@ -107,6 +114,32 @@ function entryMaxTokens(entry: OpenRouterEntry): number | undefined {
   return positiveInteger(entry.top_provider?.max_completion_tokens ?? entry.max_completion_tokens);
 }
 
+function parseReasoningEfforts(record: Record<string, unknown>): EffortLevel[] | undefined {
+  const direct = normalizeEffortLevels(
+    record.supported_efforts ??
+    record.supportedEfforts ??
+    record.supported_reasoning_efforts ??
+    record.supportedReasoningEfforts ??
+    record.reasoning_efforts ??
+    record.reasoningEfforts ??
+    record.efforts,
+  );
+  if (direct) return direct;
+
+  const reasoning = record.reasoning;
+  if (!reasoning || typeof reasoning !== "object" || Array.isArray(reasoning)) return undefined;
+  const nested = reasoning as Record<string, unknown>;
+  return normalizeEffortLevels(
+    nested.supported_efforts ??
+    nested.supportedEfforts ??
+    nested.supported_reasoning_efforts ??
+    nested.supportedReasoningEfforts ??
+    nested.efforts ??
+    nested.levels,
+  );
+}
+
+
 export function lookupOpenRouterMetadata(
   entries: OpenRouterEntry[] | null,
   query: Pick<ModelMetadataQuery, "providerId" | "modelId" | "baseUrl" | "knownContextWindow">,
@@ -131,10 +164,11 @@ export function lookupOpenRouterMetadata(
     if (score === 0) continue;
     const contextWindow = entryContext(entry);
     const maxTokens = entryMaxTokens(entry);
-    if (contextWindow === undefined && maxTokens === undefined) continue;
+    const efforts = parseReasoningEfforts(entry as unknown as Record<string, unknown>);
+    if (contextWindow === undefined && maxTokens === undefined && !efforts) continue;
     let adjusted = score;
     if (vendor && vendorHints.has(vendor)) adjusted += 0.5;
-    matches.push({ vendor, modelId: last, score: adjusted, contextWindow, maxTokens });
+    matches.push({ vendor, modelId: last, score: adjusted, contextWindow, maxTokens, efforts });
   }
   if (matches.length === 0) return null;
 
@@ -146,10 +180,16 @@ export function lookupOpenRouterMetadata(
   const topScore = Math.max(...candidates.map((match) => match.score));
   const top = candidates.filter((match) => match.score === topScore);
   // 同名模型跨厂商版本仍歧义时不臆测，交由本地配置/native/手动覆盖处理。
-  if (new Set(top.map((match) => `${match.contextWindow}/${match.maxTokens}`)).size > 1) return null;
+  if (new Set(top.map((match) =>
+    `${match.contextWindow}/${match.maxTokens}/${match.efforts?.join(",") ?? ""}`
+  )).size > 1) return null;
 
   const best = top[0];
-  return { contextWindow: best.contextWindow, maxTokens: best.maxTokens };
+  return {
+    contextWindow: best.contextWindow,
+    maxTokens: best.maxTokens,
+    ...(best.efforts ? { efforts: best.efforts } : {}),
+  };
 }
 
 function unwrapBridgeBody(response: { status: number; body: string }): OpenRouterCatalog {
@@ -192,42 +232,75 @@ function readStorageMetadata(value: unknown): CachedModelMetadata | null {
 
   const contextWindow = positiveInteger(cached.contextWindow);
   const maxTokens = positiveInteger(cached.maxTokens);
-  if (contextWindow === undefined && maxTokens === undefined) return null;
+  const efforts = normalizeEffortLevels(cached.efforts);
+  if (contextWindow === undefined && maxTokens === undefined && !efforts) return null;
   return {
     fetchedAt: cached.fetchedAt,
     source: cached.source,
     ...(contextWindow !== undefined ? { contextWindow } : {}),
     ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(efforts ? { efforts } : {}),
   };
+}
+
+export async function readCachedModelMetadata(
+  ctx: PluginContext,
+  providerId: string,
+  modelId: string,
+): Promise<ModelMetadata | null> {
+  try {
+    const cached = readStorageMetadata(
+      await ctx.storage.get<CachedModelMetadata>(modelMetadataCacheKey(providerId, modelId)),
+    );
+    if (!cached) return null;
+    return {
+      ...(cached.contextWindow !== undefined ? { contextWindow: cached.contextWindow } : {}),
+      ...(cached.maxTokens !== undefined ? { maxTokens: cached.maxTokens } : {}),
+      ...(cached.efforts ? { efforts: cached.efforts } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function writeCachedModelMetadata(
+  ctx: PluginContext,
+  providerId: string,
+  modelId: string,
+  metadata: ModelMetadata,
+  source = "query",
+): Promise<void> {
+  const contextWindow = positiveInteger(metadata.contextWindow);
+  const maxTokens = positiveInteger(metadata.maxTokens);
+  const efforts = normalizeEffortLevels(metadata.efforts);
+  if (contextWindow === undefined && maxTokens === undefined && !efforts) return;
+  try {
+    await ctx.storage.set(modelMetadataCacheKey(providerId, modelId), {
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+      ...(efforts ? { efforts } : {}),
+      fetchedAt: Date.now(),
+      source,
+    } satisfies CachedModelMetadata);
+  } catch {
+    // Storage failures still return this turn's metadata.
+  }
 }
 
 export async function queryModelMetadata(
   ctx: PluginContext,
   query: ModelMetadataQuery,
 ): Promise<ModelMetadata | null> {
-  const cacheKey = modelMetadataCacheKey(query.providerId, query.modelId);
-  try {
-    if (!query.force) {
-      const cached = readStorageMetadata(await ctx.storage.get<CachedModelMetadata>(cacheKey));
-      if (cached) return { contextWindow: cached.contextWindow, maxTokens: cached.maxTokens };
-    }
-  } catch {
-    // A failing cache must not block metadata lookup.
+  if (!query.force) {
+    const cached = await readCachedModelMetadata(ctx, query.providerId, query.modelId);
+    if (cached) return cached;
   }
 
   const catalog = await loadOpenRouterCatalog(ctx, query.force === true);
   const metadata = lookupOpenRouterMetadata(catalog, query);
   if (!metadata) return null;
 
-  try {
-    await ctx.storage.set(cacheKey, {
-      ...metadata,
-      fetchedAt: Date.now(),
-      source: "openrouter",
-    } satisfies CachedModelMetadata);
-  } catch {
-    // Storage failures still return this turn's metadata.
-  }
+  await writeCachedModelMetadata(ctx, query.providerId, query.modelId, metadata, "openrouter");
   return metadata;
 }
 
@@ -238,9 +311,9 @@ export interface ProviderModelMetadataQuery {
 }
 
 /**
- * 从渠道自己的模型列表接口（/v1/models 等）读取上下文窗口与最大输出。
- * 部分聚合网关会在模型条目里直接携带 context_window/max_tokens/limit 字段，
- * 命中即可省去 OpenRouter 目录查询；取不到时返回 null，由调用方继续兜底。
+ * 从渠道自己的模型列表接口（/v1/models 等）读取上下文窗口、最大输出与推理强度档位。
+ * 部分聚合网关会在模型条目里直接携带 context_window/max_tokens/limit 或
+ * reasoning.supported_efforts 字段；取不到的字段返回后由调用方继续用 OpenRouter/默认值兜底。
  */
 export async function queryProviderModelMetadata(
   ctx: PluginContext,
@@ -267,7 +340,14 @@ export async function queryProviderModelMetadata(
         record.maxTokens ?? record.max_tokens ?? record.max_output_tokens ?? record.maxOutputTokens
           ?? limit.output ?? limit.maxTokens ?? limit.max_tokens ?? limit.maxOutputTokens,
       );
-      if (contextWindow !== undefined || maxTokens !== undefined) return { contextWindow, maxTokens };
+      const efforts = parseReasoningEfforts(record);
+      if (contextWindow !== undefined || maxTokens !== undefined || efforts) {
+        return {
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+          ...(maxTokens !== undefined ? { maxTokens } : {}),
+          ...(efforts ? { efforts } : {}),
+        };
+      }
     }
     return null;
   } catch (error) {

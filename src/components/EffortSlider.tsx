@@ -1,9 +1,9 @@
 import { React } from "../react-context";
 import type { EffortLevel } from "../types";
-import { EFFORT_LEVELS } from "./EffortSection";
 import { FlameOverlay } from "./EffortFlame";
 
 interface EffortSliderProps {
+  levels: readonly EffortLevel[];
   position: number;
   savedIndex: number;
   disabled: boolean;
@@ -22,6 +22,7 @@ interface EffortSliderProps {
 }
 
 export function EffortSlider({
+  levels,
   position,
   savedIndex,
   disabled,
@@ -39,7 +40,8 @@ export function EffortSlider({
   draftRef,
 }: EffortSliderProps) {
   const index = Math.round(position);
-  const fraction = position / (EFFORT_LEVELS.length - 1);
+  const maxIndex = Math.max(0, levels.length - 1);
+  const fraction = maxIndex > 0 ? position / maxIndex : 0;
   const dragging = pointerRef.current !== null;
 
   const handlePointerDown = (e: React.PointerEvent<HTMLInputElement>) => {
@@ -69,8 +71,8 @@ export function EffortSlider({
     keyboardRef.current = true;
     onUpdatePreview(
       e.key === "Home" ? 0 :
-      e.key === "End" ? EFFORT_LEVELS.length - 1 :
-      Math.max(0, Math.min(EFFORT_LEVELS.length - 1, Math.round(draftRef.current) + changes[e.key]))
+      e.key === "End" ? maxIndex :
+      Math.max(0, Math.min(maxIndex, Math.round(draftRef.current) + changes[e.key]))
     );
   };
 
@@ -103,7 +105,7 @@ export function EffortSlider({
           style={{ width: `calc(${fraction} * (100% - 21px) + 21px)` }}
         />
         <div className="ms-effort-ticks" aria-hidden>
-          {EFFORT_LEVELS.map((level, i) => (
+          {levels.map((level, i) => (
             <span key={level} style={{
               opacity: isMax && !reducedMotion ? 0 : i > index ? 0.3 : 1,
               transform: isMax && !reducedMotion ? `translate(${blast[i].x}px, ${blast[i].y}px) rotate(${blast[i].rotate}deg)` : "none",
@@ -116,12 +118,12 @@ export function EffortSlider({
           className="ms-range"
           type="range"
           min={0}
-          max={EFFORT_LEVELS.length - 1}
+          max={maxIndex}
           step={0.01}
           value={position}
           disabled={disabled}
           aria-label="推理强度"
-          aria-valuetext={EFFORT_LEVELS[index]}
+          aria-valuetext={levels[index] ?? levels[0]}
           onPointerDown={handlePointerDown}
           onPointerUp={handlePointerUp}
           onPointerCancel={onCancel}

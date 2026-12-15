@@ -92,6 +92,25 @@ describe("model-metadata", () => {
     })).toBeNull();
   });
 
+  it("reads reasoning effort levels from OpenRouter reasoning.supported_efforts", () => {
+    const entries = [
+      {
+        id: "openai/reasoning-model",
+        context_length: 200_000,
+        top_provider: { max_completion_tokens: 8_192 },
+        reasoning: { supported_efforts: ["max", "high", "low", "none", "minimal"] },
+      },
+    ];
+    expect(lookupOpenRouterMetadata(entries, {
+      providerId: "openai",
+      modelId: "reasoning-model",
+    })).toEqual({
+      contextWindow: 200_000,
+      maxTokens: 8_192,
+      efforts: ["low", "high", "max"],
+    });
+  });
+
   it("caches metadata per provider and model without fetching a second time", async () => {
     const ctx = createContext();
 
@@ -114,6 +133,40 @@ describe("model-metadata", () => {
       "model-metadata:plugin_model-switcher_custom_2:shared-model",
       expect.objectContaining({ contextWindow: 200_000, maxTokens: 8_192 }),
     );
+    expect(ctx.bridge.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("caches reasoning effort levels with the metadata", async () => {
+    const ctx = createContext();
+    vi.mocked(ctx.bridge.invoke).mockResolvedValue({
+      status: 200,
+      body: JSON.stringify({
+        data: [{
+          id: "openai/shared-model",
+          context_length: 200_000,
+          top_provider: { max_completion_tokens: 8_192 },
+          reasoning: { supported_efforts: ["max", "medium", "low"] },
+        }],
+      }),
+    });
+
+    await expect(queryModelMetadata(ctx, {
+      providerId: "plugin_model-switcher_custom_1",
+      modelId: "shared-model",
+      force: true,
+    })).resolves.toEqual({
+      contextWindow: 200_000,
+      maxTokens: 8_192,
+      efforts: ["low", "medium", "max"],
+    });
+    await expect(queryModelMetadata(ctx, {
+      providerId: "plugin_model-switcher_custom_1",
+      modelId: "shared-model",
+    })).resolves.toEqual({
+      contextWindow: 200_000,
+      maxTokens: 8_192,
+      efforts: ["low", "medium", "max"],
+    });
     expect(ctx.bridge.invoke).toHaveBeenCalledTimes(1);
   });
 });
@@ -151,6 +204,38 @@ describe("queryProviderModelMetadata", () => {
       baseUrl: "https://api.example.com/v1",
       modelId: "model-a",
     })).resolves.toBeNull();
+  });
+
+  it("reads reasoning effort levels from the provider model entry", async () => {
+    fetchEntries.mockResolvedValue([
+      {
+        id: "provider-a/model-a",
+        context_window: 128_000,
+        max_tokens: 8_192,
+        reasoning: { supported_efforts: ["high", "low", "none"] },
+      },
+    ]);
+
+    await expect(queryProviderModelMetadata({} as PluginContext, {
+      baseUrl: "https://api.example.com/v1",
+      apiKey: "sk-test",
+      modelId: "model-a",
+    })).resolves.toEqual({
+      contextWindow: 128_000,
+      maxTokens: 8_192,
+      efforts: ["low", "high"],
+    });
+  });
+
+  it("returns efforts even when the provider entry has no window fields", async () => {
+    fetchEntries.mockResolvedValue([
+      { id: "model-a", supported_efforts: ["xhigh", "low"] },
+    ]);
+
+    await expect(queryProviderModelMetadata({} as PluginContext, {
+      baseUrl: "https://api.example.com/v1",
+      modelId: "model-a",
+    })).resolves.toEqual({ efforts: ["low", "xhigh"] });
   });
 
   it("returns null without a baseUrl or when the request fails", async () => {

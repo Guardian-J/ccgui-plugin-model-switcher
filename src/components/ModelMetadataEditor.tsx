@@ -1,10 +1,12 @@
 import { React, useEffect, useRef, useState } from "../react-context";
 import type { PluginContext } from "../ccgui-plugin";
-import type { CliEngineId } from "../types";
+import type { CliEngineId, EffortLevel } from "../types";
 import {
   normalizeMetadataModelId,
   queryModelMetadata,
   queryProviderModelMetadata,
+  readCachedModelMetadata,
+  writeCachedModelMetadata,
   type ModelMetadata,
 } from "../model-metadata";
 import {
@@ -31,6 +33,8 @@ interface Props {
   nativeModels: NativeModel[];
   onStatus: (message: string) => void;
   onSaved: (metadata: ModelMetadata) => void;
+  /** 查询/缓存到的推理强度档位变化时通知父组件；undefined 表示回退默认 low~ultra。 */
+  onEffortsChange?: (efforts: readonly EffortLevel[] | undefined) => void;
 }
 
 function metadataValue(value: unknown): number | undefined {
@@ -57,6 +61,7 @@ function mergeMetadata(...sources: Array<ModelMetadata | null | undefined>): Mod
     if (!source) continue;
     if (result.contextWindow === undefined) result.contextWindow = source.contextWindow;
     if (result.maxTokens === undefined) result.maxTokens = source.maxTokens;
+    if (result.efforts === undefined && source.efforts?.length) result.efforts = source.efforts;
   }
   return result;
 }
@@ -79,6 +84,7 @@ export function ModelMetadataEditor({
   nativeModels,
   onStatus,
   onSaved,
+  onEffortsChange,
 }: Props) {
   const [metadata, setMetadata] = useState<ModelMetadata>({});
   const [overrideActive, setOverrideActive] = useState(false);
@@ -106,14 +112,16 @@ export function ModelMetadataEditor({
         contextWindow: native?.contextWindow ?? undefined,
         maxTokens: native?.maxTokens ?? undefined,
       };
-      const [override, config] = await Promise.all([
+      const [override, config, cached] = await Promise.all([
         readModelContextOverride(engine, hostModelId),
         supportsNativeConfig ? readPiFamilyModelMetadata(engine, channel, modelId) : Promise.resolve(null),
+        readCachedModelMetadata(ctx, effectiveProviderId, modelId),
       ]);
       let next = mergeMetadata(
         override === undefined ? undefined : { contextWindow: override },
         config,
         nativeMetadata,
+        cached?.efforts ? { efforts: cached.efforts } : undefined,
       );
       setOverrideActive(override !== undefined);
       setConfigActive(Boolean(config && (config.contextWindow !== undefined || config.maxTokens !== undefined)));
@@ -124,7 +132,7 @@ export function ModelMetadataEditor({
           await updatePiFamilyModelMetadata(engine, channel, modelId, fetched, true);
           const refreshed = await readPiFamilyModelMetadata(engine, channel, modelId);
           setConfigActive(Boolean(refreshed && (refreshed.contextWindow !== undefined || refreshed.maxTokens !== undefined)));
-          next = mergeMetadata(fetched, refreshed, nativeMetadata);
+          next = mergeMetadata(fetched, refreshed, nativeMetadata, next);
         } else {
           next = mergeMetadata(fetched, next);
         }
@@ -140,29 +148,40 @@ export function ModelMetadataEditor({
       // 先问渠道模型接口（按当前 modelId），再兜底 OpenRouter（用指定模型名，未指定则用当前 modelId）。
       if (force) {
         attemptedRemote = true;
+        let providerFetched: ModelMetadata | null = null;
         if (channel?.baseUrl) {
-          const viaApi = await queryProviderModelMetadata(ctx, {
+          providerFetched = await queryProviderModelMetadata(ctx, {
             baseUrl: channel.baseUrl,
             apiKey: channel.apiKey,
             modelId,
           });
-          if (viaApi) await applyFetched(viaApi);
         }
-        // 渠道模型接口未命中时，总是再问 OpenRouter，不受本地已有值限制。
-        if (!remoteHit) {
+        // 渠道接口已提供完整上下文且带推理强度时不再问 OpenRouter；
+        // 缺上下文或推理强度时继续用 OpenRouter 补齐，避免只能拿到默认 low~ultra。
+        let remoteFetched = providerFetched;
+        const needsOpenRouter = !providerFetched
+          || providerFetched.contextWindow === undefined
+          || (supportsNativeConfig && providerFetched.maxTokens === undefined)
+          || !providerFetched.efforts?.length;
+        if (needsOpenRouter) {
           const fetched = await queryModelMetadata(ctx, {
             providerId: effectiveProviderId,
             modelId: (customModelName ?? modelId).trim(),
             baseUrl: channel?.baseUrl,
-            knownContextWindow: next.contextWindow ?? nativeMetadata.contextWindow,
+            knownContextWindow: providerFetched?.contextWindow ?? next.contextWindow ?? nativeMetadata.contextWindow,
             force: true,
           });
-          if (fetched) await applyFetched(fetched);
+          if (fetched) remoteFetched = mergeMetadata(providerFetched, fetched);
+        }
+        if (remoteFetched) {
+          await writeCachedModelMetadata(ctx, effectiveProviderId, modelId, remoteFetched);
+          await applyFetched(remoteFetched);
         }
       }
 
       if (request.current !== requestId) return;
       setMetadata(next);
+      onEffortsChange?.(next.efforts);
       setContextInput(formatMetadataValue(next.contextWindow));
       setMaxInput(formatMetadataValue(next.maxTokens));
       if (attemptedRemote) {
@@ -211,7 +230,12 @@ export function ModelMetadataEditor({
     }
     setSaving(true);
     try {
-      let saved: ModelMetadata = { contextWindow, maxTokens };
+      const retainedEfforts = metadata.efforts;
+      let saved: ModelMetadata = {
+        contextWindow,
+        maxTokens,
+        ...(retainedEfforts ? { efforts: retainedEfforts } : {}),
+      };
       if (supportsNativeConfig) {
         saved = await updatePiFamilyModelMetadata(
           engine,
@@ -220,10 +244,11 @@ export function ModelMetadataEditor({
           { contextWindow, maxTokens },
           true,
         ) ?? saved;
+        if (retainedEfforts) saved = { ...saved, efforts: retainedEfforts };
         setConfigActive(true);
       } else {
         // 非 native CLI 没有 models.yml，只更新展示用覆盖。
-        saved = { contextWindow };
+        saved = { contextWindow, ...(retainedEfforts ? { efforts: retainedEfforts } : {}) };
       }
       // 覆盖值写记忆档：宿主仪表分母实时读它、优先级高于不刷新的 models.yml catalog，
       // 这样 omp/pi 手动设置的窗口不必等宿主重探目录即可生效。
@@ -253,12 +278,12 @@ export function ModelMetadataEditor({
         await clearPiFamilyModelMetadata(engine, channel, modelId);
         setOverrideActive(false);
         setConfigActive(false);
-        setMetadata({});
+        setMetadata(metadata.efforts ? { efforts: metadata.efforts } : {});
         setContextInput("");
         setMaxInput("");
         setEditing(false);
         setResult(null);
-        onSaved({});
+        onSaved(metadata.efforts ? { efforts: metadata.efforts } : {});
         onStatus("已清除模型窗口配置");
       } else {
         setOverrideActive(false);

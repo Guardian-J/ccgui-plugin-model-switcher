@@ -160,6 +160,10 @@ export function CliModelFlyoutMenu({
   const legacyEngine = useRef(initialState.selectedCli);
   const [fetchingModels, setFetchingModels] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [effortLevelsState, setEffortLevelsState] = useState<{
+    key: string;
+    levels?: readonly EffortLevel[];
+  } | null>(null);
   const [pendingDeleteModel, setPendingDeleteModel] = useState<string | null>(null);
   const [showAddChannel, setShowAddChannel] = useState(false);
   const [channelForm, setChannelForm] = useState({ ...EMPTY_CHANNEL_FORM });
@@ -629,6 +633,13 @@ export function CliModelFlyoutMenu({
       ? `${qualified}[1m]`
       : qualified;
   })();
+  const effortLevelsKey = JSON.stringify([
+    activeEngine,
+    activeChannel?.id ?? "",
+    activeChannel?.baseUrl ?? "",
+    hostSelectedModel,
+  ]);
+  const effortLevels = effortLevelsState?.key === effortLevelsKey ? effortLevelsState.levels : undefined;
   const nativeIds = nativeActive ? nativeModels.map((model) => model.id) : undefined;
   const compatibilityFor = (model: string) => {
     const cleanId = model.replace(/\[1m\]$/i, "");
@@ -1736,6 +1747,7 @@ export function CliModelFlyoutMenu({
               onCustomInputChange={setCustomInput}
               onAddCustomModel={() => void handleAddCustomModel()}
               effort={state.effort || "high"}
+              efforts={effortLevels}
               onEffortChange={handleEffortChange}
               enable1M={Boolean(state.enable1MContext)}
               onToggle1M={(enabled) => void handleToggle1M(enabled)}
@@ -1756,6 +1768,9 @@ export function CliModelFlyoutMenu({
                   onSaved={() => {
                     invalidateNativeCatalogCache(activeEngine);
                     void loadChannels(activeEngine);
+                  }}
+                  onEffortsChange={(levels) => {
+                    setEffortLevelsState({ key: effortLevelsKey, levels });
                   }}
                 />
               ) : null}

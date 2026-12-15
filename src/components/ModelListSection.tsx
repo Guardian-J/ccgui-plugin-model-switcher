@@ -34,6 +34,8 @@ interface ModelListSectionProps {
   onCustomInputChange: (val: string) => void;
   onAddCustomModel: () => void;
   effort: EffortLevel;
+  /** 当前模型查询到的推理强度档位；缺省使用默认 low~ultra。 */
+  efforts?: readonly EffortLevel[];
   onEffortChange: (effort: EffortLevel) => Promise<boolean>;
   enable1M: boolean;
   onToggle1M: (enabled: boolean) => void;
@@ -59,6 +61,7 @@ export function ModelListSection({
   onCustomInputChange,
   onAddCustomModel,
   effort,
+  efforts,
   onEffortChange,
   enable1M,
   onToggle1M,
@@ -206,6 +209,7 @@ export function ModelListSection({
         key={activeEngine}
         engine={activeEngine}
         effort={effort}
+        efforts={efforts}
         onChange={onEffortChange}
         disabled={fetchingModels}
         enable1M={(activeEngine === "claude" || activeEngine === "codex" || activeEngine === "omp" || activeEngine === "pi") ? enable1M : false}

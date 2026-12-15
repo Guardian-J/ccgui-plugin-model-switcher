@@ -7,17 +7,29 @@ import { ModelMetadataEditor } from "./ModelMetadataEditor";
 import type { PluginContext } from "../ccgui-plugin";
 import type { CliEngineId } from "../types";
 
-const { readPiMetadata, writePiMetadata, clearPiMetadata, queryMetadata, queryProviderMetadata, readOverride, writeOverride, clearOverride } =
-  vi.hoisted(() => ({
-    readPiMetadata: vi.fn(),
-    writePiMetadata: vi.fn(),
-    clearPiMetadata: vi.fn(),
-    queryMetadata: vi.fn(),
-    queryProviderMetadata: vi.fn(),
-    readOverride: vi.fn(),
-    writeOverride: vi.fn(),
-    clearOverride: vi.fn(),
-  }));
+const {
+  readPiMetadata,
+  writePiMetadata,
+  clearPiMetadata,
+  queryMetadata,
+  queryProviderMetadata,
+  readCachedMetadata,
+  writeCachedMetadata,
+  readOverride,
+  writeOverride,
+  clearOverride,
+} = vi.hoisted(() => ({
+  readPiMetadata: vi.fn(),
+  writePiMetadata: vi.fn(),
+  clearPiMetadata: vi.fn(),
+  queryMetadata: vi.fn(),
+  queryProviderMetadata: vi.fn(),
+  readCachedMetadata: vi.fn(),
+  writeCachedMetadata: vi.fn(),
+  readOverride: vi.fn(),
+  writeOverride: vi.fn(),
+  clearOverride: vi.fn(),
+}));
 
 vi.mock("../system-bridge", () => ({
   readPiFamilyModelMetadata: readPiMetadata,
@@ -30,6 +42,8 @@ vi.mock("../model-metadata", () => ({
   normalizeMetadataModelId: (modelId: string) => modelId.toLowerCase(),
   queryModelMetadata: queryMetadata,
   queryProviderModelMetadata: queryProviderMetadata,
+  readCachedModelMetadata: readCachedMetadata,
+  writeCachedModelMetadata: writeCachedMetadata,
 }));
 
 vi.mock("../model-context-override", () => ({
@@ -53,7 +67,8 @@ interface EditorProps {
   modelId: string;
   nativeModels: Parameters<typeof ModelMetadataEditor>[0]["nativeModels"];
   onStatus: (message: string) => void;
-  onSaved: (metadata: { contextWindow?: number; maxTokens?: number }) => void;
+  onSaved: (metadata: { contextWindow?: number; maxTokens?: number; efforts?: string[] }) => void;
+  onEffortsChange?: (efforts: readonly string[] | undefined) => void;
 }
 
 function renderEditor(props: EditorProps) {
@@ -103,6 +118,8 @@ describe("ModelMetadataEditor", () => {
     clearPiMetadata.mockReset();
     queryMetadata.mockReset();
     queryProviderMetadata.mockReset();
+    readCachedMetadata.mockReset();
+    writeCachedMetadata.mockReset();
     readOverride.mockReset();
     writeOverride.mockReset();
     clearOverride.mockReset();
@@ -111,9 +128,36 @@ describe("ModelMetadataEditor", () => {
     clearPiMetadata.mockResolvedValue(true);
     queryMetadata.mockResolvedValue(null);
     queryProviderMetadata.mockResolvedValue(null);
+    readCachedMetadata.mockResolvedValue(null);
+    writeCachedMetadata.mockResolvedValue(undefined);
     readOverride.mockResolvedValue(undefined);
     writeOverride.mockResolvedValue(undefined);
     clearOverride.mockResolvedValue(undefined);
+  });
+
+  it("loads cached reasoning effort levels without remote queries", async () => {
+    readCachedMetadata.mockResolvedValue({ efforts: ["low", "max"] });
+    const onEffortsChange = vi.fn();
+    let host!: HTMLElement;
+    await act(async () => {
+      host = renderEditor({
+        ctx: {} as PluginContext,
+        engine: "dsh",
+        channel: { id: "provider" },
+        providerId: "provider",
+        hostModelId: "model",
+        modelId: "model",
+        nativeModels: [],
+        onStatus: vi.fn(),
+        onSaved: vi.fn(),
+        onEffortsChange,
+      }).host;
+    });
+
+    expect(queryProviderMetadata).not.toHaveBeenCalled();
+    expect(queryMetadata).not.toHaveBeenCalled();
+    expect(onEffortsChange).toHaveBeenLastCalledWith(["low", "max"]);
+    expect(host.textContent).toContain("未设置");
   });
 
   it("prefers a persisted override over native metadata for every CLI", async () => {
@@ -196,8 +240,13 @@ describe("ModelMetadataEditor", () => {
     expect(host.textContent).toContain("256k");
   });
 
-  it("模型接口已提供上下文信息时不再查询 OpenRouter", async () => {
-    queryProviderMetadata.mockResolvedValue({ contextWindow: 128_000, maxTokens: 8_192 });
+  it("模型接口已提供上下文与推理强度时不再查询 OpenRouter", async () => {
+    queryProviderMetadata.mockResolvedValue({
+      contextWindow: 128_000,
+      maxTokens: 8_192,
+      efforts: ["low", "high", "max"],
+    });
+    const onEffortsChange = vi.fn();
     let host!: HTMLElement;
     await act(async () => {
       host = renderEditor({
@@ -210,6 +259,7 @@ describe("ModelMetadataEditor", () => {
         nativeModels: [],
         onStatus: vi.fn(),
         onSaved: vi.fn(),
+        onEffortsChange,
       }).host;
     });
 
@@ -217,8 +267,56 @@ describe("ModelMetadataEditor", () => {
 
     expect(queryProviderMetadata).toHaveBeenCalled();
     expect(queryMetadata).not.toHaveBeenCalled();
+    expect(writeCachedMetadata).toHaveBeenCalledWith(
+      expect.anything(),
+      "provider",
+      "model",
+      expect.objectContaining({ efforts: ["low", "high", "max"] }),
+    );
+    expect(onEffortsChange).toHaveBeenLastCalledWith(["low", "high", "max"]);
     expect(writeOverride).toHaveBeenCalledWith("dsh", "model", 128_000);
     expect(host.textContent).toContain("128k");
+  });
+
+  it("模型接口缺少推理强度时继续查询 OpenRouter 补齐", async () => {
+    queryProviderMetadata.mockResolvedValue({ contextWindow: 128_000, maxTokens: 8_192 });
+    queryMetadata.mockResolvedValue({
+      contextWindow: 128_000,
+      maxTokens: 8_192,
+      efforts: ["low", "medium", "high"],
+    });
+    const onEffortsChange = vi.fn();
+    let host!: HTMLElement;
+    await act(async () => {
+      host = renderEditor({
+        ctx: {} as PluginContext,
+        engine: "dsh",
+        channel: { id: "provider", baseUrl: "https://api.dsh.example/v1" },
+        providerId: "provider",
+        hostModelId: "model",
+        modelId: "model",
+        nativeModels: [],
+        onStatus: vi.fn(),
+        onSaved: vi.fn(),
+        onEffortsChange,
+      }).host;
+    });
+
+    await triggerQuery(host);
+
+    expect(queryProviderMetadata).toHaveBeenCalled();
+    expect(queryMetadata).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      providerId: "provider",
+      modelId: "model",
+      force: true,
+    }));
+    expect(onEffortsChange).toHaveBeenLastCalledWith(["low", "medium", "high"]);
+    expect(writeCachedMetadata).toHaveBeenCalledWith(
+      expect.anything(),
+      "provider",
+      "model",
+      expect.objectContaining({ contextWindow: 128_000, maxTokens: 8_192, efforts: ["low", "medium", "high"] }),
+    );
   });
 
   it("输入查询用指定模型名查 OpenRouter 并写入窗口参数", async () => {

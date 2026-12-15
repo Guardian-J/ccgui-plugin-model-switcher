@@ -2,6 +2,33 @@ export type CliEngineId = "claude" | "codex" | "omp" | "kimi" | "grok" | "pi" | 
 
 export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 
+/** 默认推理强度档位（滑块顺序）。查询到模型专属档位时用查询结果覆盖。 */
+export const EFFORT_LEVELS: readonly EffortLevel[] = [
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+];
+
+export function isEffortLevel(value: unknown): value is EffortLevel {
+  return typeof value === "string" && (EFFORT_LEVELS as readonly string[]).includes(value);
+}
+
+/** 归一化查询到的推理强度档位：忽略未知/宿主不支持的档位，按默认顺序去重。 */
+export function normalizeEffortLevels(value: unknown): EffortLevel[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const present = new Set<EffortLevel>();
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const level = item.trim().toLowerCase();
+    if (isEffortLevel(level)) present.add(level);
+  }
+  if (present.size === 0) return undefined;
+  return EFFORT_LEVELS.filter((level) => present.has(level));
+}
+
 export interface CliOption {
   id: CliEngineId;
   name: string;

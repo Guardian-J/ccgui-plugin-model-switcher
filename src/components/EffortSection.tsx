@@ -1,27 +1,20 @@
 import { React, useEffect, useMemo, useRef, useState } from "../react-context";
-import type { EffortLevel } from "../types";
+import { EFFORT_LEVELS, normalizeEffortLevels, type EffortLevel } from "../types";
 import { EffortSlider } from "./EffortSlider";
-
-export const EFFORT_LEVELS: readonly EffortLevel[] = [
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-  "ultra",
-];
 
 interface Props {
   engine?: string;
   effort: EffortLevel;
+  /** 模型查询到的推理强度档位；为空时回退默认 low~ultra。 */
+  efforts?: readonly EffortLevel[];
   onChange: (level: EffortLevel) => boolean | void | Promise<boolean | void>;
   disabled?: boolean;
   enable1M: boolean;
   onToggle1M: (enabled: boolean) => void;
 }
 
-function useEffortState(effort: EffortLevel, disabled: boolean) {
-  const savedIndex = Math.max(0, EFFORT_LEVELS.indexOf(effort));
+function useEffortState(effort: EffortLevel, disabled: boolean, levels: readonly EffortLevel[]) {
+  const savedIndex = Math.max(0, levels.indexOf(effort));
   const [preview, setPreview] = useState<number | null>(null);
   const draft = useRef(savedIndex);
   const pointer = useRef<number | null>(null);
@@ -35,7 +28,7 @@ function useEffortState(effort: EffortLevel, disabled: boolean) {
       draft.current = savedIndex;
       setPreview(null);
     }
-  }, [savedIndex]);
+  }, [savedIndex, levels]);
 
   return {
     savedIndex,
@@ -78,25 +71,33 @@ function useMediaQueries() {
 export function EffortSection({
   engine,
   effort,
+  efforts,
   onChange,
   disabled = false,
   enable1M,
   onToggle1M,
 }: Props) {
-  const state = useEffortState(effort, disabled);
+  const levels = useMemo<readonly EffortLevel[]>(() => {
+    const queried = normalizeEffortLevels(efforts);
+    if (!queried) return EFFORT_LEVELS;
+    if (queried.includes(effort)) return queried;
+    // 保留当前正在生效的档位，避免查询结果缺少该档位时滑块位置与显示值失真。
+    return EFFORT_LEVELS.filter((level) => queried.includes(level) || level === effort);
+  }, [efforts, effort]);
+  const state = useEffortState(effort, disabled, levels);
   const { reducedMotion, visible } = useMediaQueries();
 
   const position = state.preview ?? state.savedIndex;
   const index = Math.round(position);
   const dragging = state.pointer.current !== null;
-  const isMax = index === EFFORT_LEVELS.length - 1 && !dragging && !state.keyboard.current && !state.pending;
+  const isMax = levels.length > 1 && index === levels.length - 1 && !dragging && !state.keyboard.current && !state.pending;
 
-  const blast = useMemo(() => EFFORT_LEVELS.map(() => ({
+  const blast = useMemo(() => levels.map(() => ({
     x: -(70 + Math.random() * 130),
     y: (Math.random() - 0.5) * 70,
     rotate: (Math.random() - 0.5) * 720,
     delay: Math.random() * 0.3,
-  })), [isMax]);
+  })), [isMax, levels]);
 
   const updatePreview = (value: number) => {
     state.draft.current = value;
@@ -122,7 +123,7 @@ export function EffortSection({
     state.saving.current = true;
     state.setPending(true);
     try {
-      await onChange(EFFORT_LEVELS[next]);
+      await onChange(levels[next]);
     } catch (error) {
       state.setSaveError(error instanceof Error ? error.message : "推理强度保存失败，请重试");
     } finally {
@@ -139,12 +140,13 @@ export function EffortSection({
     <div className="ms-effort" data-dragging={dragging || state.keyboard.current || undefined}>
       <div className="ms-effort-heading">
         <span className="ms-effort-label">
-          推理强度 <output key={EFFORT_LEVELS[index]}>{EFFORT_LEVELS[index]}</output>
+          推理强度 <output key={levels[index]}>{levels[index]}</output>
         </span>
         <EffortSlider
+          levels={levels}
           position={position}
           savedIndex={state.savedIndex}
-          disabled={disabled}
+          disabled={disabled || levels.length <= 1}
           pending={state.pending}
           isMax={isMax}
           reducedMotion={reducedMotion}
