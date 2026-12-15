@@ -667,6 +667,58 @@ describe('getSystemEngines 并发强制刷新', () => {
       expect(writtenText).toContain('maxTokens: 8192');
     });
 
+    it('写入模型元数据时同步更新 models.yml 的 thinking.efforts，且后续档位切换不覆盖回硬编码 5 档', async () => {
+      const initialYaml = `providers:
+  plugin_model-switcher_sta1n:
+    name: "sta1n"
+    baseUrl: "https://sta1n.ai/v1"
+    api: openai-responses
+    auth: apiKey
+    apiKey: "sk-1"
+    models:
+      - id: "gemini-4-neon"
+        reasoning: true
+        thinking: {"mode":"effort","defaultLevel":"max","efforts":["low","medium","high","xhigh","max"]}
+        contextWindow: 200000
+`;
+      let currentYaml = initialYaml;
+      vi.mocked(invokeHost).mockImplementation(async (cmd, args?: Record<string, unknown>) => {
+        if (cmd === 'pi_family_models_config_read') return { text: currentYaml, file: { format: 'yaml' } };
+        if (cmd === 'pi_family_models_config_write') {
+          currentYaml = String(args?.text ?? '');
+          return {};
+        }
+        return {};
+      });
+
+      const updated = await updatePiFamilyModelMetadata(
+        'omp',
+        { id: 'sta1n', isPlugin: true, name: 'sta1n', baseUrl: 'https://sta1n.ai/v1', api: 'openai-responses' },
+        'gemini-4-neon',
+        { contextWindow: 1_048_576, maxTokens: 943_718, efforts: ['low', 'medium', 'high', 'xhigh'] },
+        true,
+      );
+
+      expect(updated).toEqual({
+        contextWindow: 1_048_576,
+        maxTokens: 943_718,
+        efforts: ['low', 'medium', 'high', 'xhigh'],
+      });
+      expect(currentYaml).toContain('"efforts":["low","medium","high","xhigh"]');
+      expect(currentYaml).toContain('"defaultLevel":"xhigh"');
+
+      // 后续切档位即使未显式传 supportedEfforts，也应保留 models.yml 中已落盘的 4 档而非写回 5 档
+      await updatePiFamilyModelEffort(
+        'omp',
+        { id: 'sta1n', isPlugin: true, name: 'sta1n', baseUrl: 'https://sta1n.ai/v1', api: 'openai-responses' },
+        'gemini-4-neon',
+        'high',
+        false,
+      );
+      expect(currentYaml).toContain('"efforts":["low","medium","high","xhigh"]');
+      expect(currentYaml).toContain('"defaultLevel":"high"');
+    });
+
     it('读取配置返回 provider 与 model 已有的窗口字段', async () => {
       const initialYaml = `providers:\n  plugin_model-switcher_test-provider:\n    models:\n      - id: "shared-model"\n        contextWindow: 1000000\n        maxTokens: 65536\n`;
       vi.mocked(invokeHost).mockResolvedValueOnce({ text: initialYaml, file: { format: 'yaml' } });

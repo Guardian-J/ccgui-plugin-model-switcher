@@ -29,6 +29,26 @@ export function normalizeEffortLevels(value: unknown): EffortLevel[] | undefined
   return EFFORT_LEVELS.filter((level) => present.has(level));
 }
 
+/** 当前档位不在模型支持列表时，按默认顺序收敛到最近的支持档位（等距时偏低一档，不静默升档）。 */
+export function clampEffortToLevels(
+  effort: EffortLevel,
+  levels: readonly EffortLevel[],
+): EffortLevel {
+  if (levels.length === 0 || levels.includes(effort)) return effort;
+  const targetRank = EFFORT_LEVELS.indexOf(effort);
+  let best = levels[0];
+  let bestDist = Math.abs(EFFORT_LEVELS.indexOf(best) - targetRank);
+  for (let i = 1; i < levels.length; i++) {
+    const candidate = levels[i];
+    const dist = Math.abs(EFFORT_LEVELS.indexOf(candidate) - targetRank);
+    if (dist < bestDist) {
+      best = candidate;
+      bestDist = dist;
+    }
+  }
+  return best;
+}
+
 export interface CliOption {
   id: CliEngineId;
   name: string;

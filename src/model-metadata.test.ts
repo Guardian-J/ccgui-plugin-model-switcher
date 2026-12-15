@@ -1,10 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  findNativeModelForChannel,
+  hydrateModelEfforts,
   lookupOpenRouterMetadata,
+  migrateLegacyModelEfforts,
   modelMetadataCacheKey,
   queryModelMetadata,
   queryProviderModelMetadata,
   readCachedModelEffortsSync,
+  recordModelEfforts,
+  subscribeModelEfforts,
   writeCachedModelMetadata,
 } from "./model-metadata";
 import type { PluginContext } from "./ccgui-plugin";
@@ -179,6 +184,80 @@ describe("model-metadata", () => {
       efforts: ["low", "max"],
     });
     expect(readCachedModelEffortsSync("provider-sync", "sync-model")).toEqual(["low", "max"]);
+  });
+
+  it("reuses fresh OpenRouter catalog on force query when efforts are already present", async () => {
+    const ctx = createContext();
+    vi.mocked(ctx.bridge.invoke).mockResolvedValue({
+      status: 200,
+      body: JSON.stringify({
+        data: [{
+          id: "openai/shared-model",
+          context_length: 200_000,
+          top_provider: { max_completion_tokens: 8_192 },
+          reasoning: { supported_efforts: ["max", "medium", "low"] },
+        }],
+      }),
+    });
+
+    await expect(queryModelMetadata(ctx, {
+      providerId: "plugin_model-switcher_custom_force_reuse",
+      modelId: "shared-model",
+      force: true,
+    })).resolves.toEqual({
+      contextWindow: 200_000,
+      maxTokens: 8_192,
+      efforts: ["low", "medium", "max"],
+    });
+    // 上一条用例已把含 reasoning 的目录缓存到内存，本次 force 查询直接命中，不再重复拉取 2MB 目录。
+    expect(ctx.bridge.invoke).not.toHaveBeenCalled();
+  });
+
+  it("hydrates permanent model-efforts and migrates legacy model-metadata entries without 24h expiry", async () => {
+    const ctx = createContext();
+    const expiredAt = Date.now() - 48 * 60 * 60 * 1000;
+    await ctx.storage.set("model-efforts", {
+      "model-metadata:provider-hydrated:model-h": ["low", "medium", "high"],
+    });
+    await ctx.storage.set("model-metadata:provider-legacy:model-l", {
+      contextWindow: 1_048_576,
+      maxTokens: 943_718,
+      efforts: ["low", "high", "max"],
+      fetchedAt: expiredAt,
+      source: "query",
+    });
+
+    const notified = vi.fn();
+    const unsubscribe = subscribeModelEfforts(notified);
+    await hydrateModelEfforts(ctx);
+    expect(readCachedModelEffortsSync("provider-hydrated", "model-h")).toEqual(["low", "medium", "high"]);
+
+    await migrateLegacyModelEfforts(ctx, [
+      { providerId: "provider-legacy", modelId: "model-l" },
+    ]);
+    expect(readCachedModelEffortsSync("provider-legacy", "model-l")).toEqual(["low", "high", "max"]);
+    expect(notified).toHaveBeenCalled();
+
+    await recordModelEfforts(ctx, "provider-live", "model-live", ["high", "xhigh"]);
+    expect(readCachedModelEffortsSync("provider-live", "model-live")).toEqual(["high", "xhigh"]);
+    unsubscribe();
+  });
+
+  it("scopes native model lookup to the active provider so same-named models across channels never collide", () => {
+    const catalogModels = [
+      { id: "plugin_model-switcher_old/gemini-4-neon", provider: "plugin_model-switcher_old", contextWindow: 200_000 },
+      { id: "plugin_model-switcher_sta1n/gemini-4-neon", provider: "plugin_model-switcher_sta1n", contextWindow: 1_048_576 },
+      { id: "gpt-5.1", contextWindow: 400_000 },
+    ];
+
+    expect(findNativeModelForChannel(catalogModels, "gemini-4-neon", "plugin_model-switcher_sta1n"))
+      .toEqual(catalogModels[1]);
+    expect(findNativeModelForChannel(catalogModels, "gemini-4-neon", "plugin_model-switcher_other"))
+      .toBeUndefined();
+    expect(findNativeModelForChannel(catalogModels, "gpt-5.1", "openai"))
+      .toEqual(catalogModels[2]);
+    expect(findNativeModelForChannel(catalogModels, "gemini-4-neon", "__native__"))
+      .toEqual(catalogModels[0]);
   });
 });
 

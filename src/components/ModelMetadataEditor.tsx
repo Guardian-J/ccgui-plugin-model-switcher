@@ -2,10 +2,12 @@ import { React, useEffect, useRef, useState } from "../react-context";
 import type { PluginContext } from "../ccgui-plugin";
 import type { CliEngineId, EffortLevel } from "../types";
 import {
-  normalizeMetadataModelId,
+  findNativeModelForChannel,
   queryModelMetadata,
   queryProviderModelMetadata,
+  readCachedModelEffortsSync,
   readCachedModelMetadata,
+  recordModelEfforts,
   writeCachedModelMetadata,
   type ModelMetadata,
 } from "../model-metadata";
@@ -15,6 +17,7 @@ import {
   writeModelContextOverride,
 } from "../model-context-override";
 import {
+  NATIVE_PROVIDER_ID,
   clearPiFamilyModelMetadata,
   readPiFamilyModelMetadata,
   updatePiFamilyModelMetadata,
@@ -66,14 +69,6 @@ function mergeMetadata(...sources: Array<ModelMetadata | null | undefined>): Mod
   return result;
 }
 
-function findNativeModel(models: NativeModel[], modelId: string): NativeModel | undefined {
-  const selected = normalizeMetadataModelId(modelId);
-  return models.find((model) => {
-    const normalized = normalizeMetadataModelId(model.id);
-    return normalized === selected || normalized.endsWith(`/${selected}`);
-  });
-}
-
 export function ModelMetadataEditor({
   ctx,
   engine,
@@ -98,10 +93,18 @@ export function ModelMetadataEditor({
   const [queryName, setQueryName] = useState("");
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
   const request = useRef(0);
+  const manualQueryActive = useRef(false);
   const supportsNativeConfig = engine === "omp" || engine === "pi";
+  const isScopedProvider = Boolean(providerId && providerId !== NATIVE_PROVIDER_ID);
+  const matchedNative = findNativeModelForChannel(nativeModels, modelId, providerId);
+  const nativeSignature = matchedNative
+    ? `${matchedNative.provider ?? ""}|${matchedNative.contextWindow ?? ""}|${matchedNative.maxTokens ?? ""}`
+    : "";
+  const prevNativeSignature = useRef(nativeSignature);
 
   async function autoFill(force: boolean, customModelName?: string): Promise<void> {
     const requestId = ++request.current;
+    if (force) manualQueryActive.current = true;
     setLoading(true);
     let attemptedRemote = false;
     let remoteHit = false;
@@ -113,8 +116,10 @@ export function ModelMetadataEditor({
       onEffortsChange?.(efforts);
     };
     try {
-      const native = findNativeModel(nativeModels, modelId);
-      const effectiveProviderId = native?.provider || providerId;
+      const native = findNativeModelForChannel(nativeModels, modelId, providerId);
+      const effectiveProviderId = isScopedProvider ? providerId : (native?.provider || providerId);
+      const syncEfforts = readCachedModelEffortsSync(effectiveProviderId, modelId);
+      if (syncEfforts?.length) reportEfforts(syncEfforts);
       const nativeMetadata: ModelMetadata = {
         contextWindow: native?.contextWindow ?? undefined,
         maxTokens: native?.maxTokens ?? undefined,
@@ -133,6 +138,7 @@ export function ModelMetadataEditor({
         config,
         nativeMetadata,
         cached?.efforts ? { efforts: cached.efforts } : undefined,
+        syncEfforts?.length ? { efforts: [...syncEfforts] } : undefined,
       );
       setOverrideActive(override !== undefined);
       setConfigActive(Boolean(config && (config.contextWindow !== undefined || config.maxTokens !== undefined)));
@@ -167,7 +173,10 @@ export function ModelMetadataEditor({
             modelId,
           });
           if (request.current !== requestId) return;
-          if (providerFetched?.efforts?.length) reportEfforts(providerFetched.efforts);
+          if (providerFetched?.efforts?.length) {
+            void recordModelEfforts(ctx, effectiveProviderId, modelId, providerFetched.efforts);
+            reportEfforts(providerFetched.efforts);
+          }
         }
         // 渠道接口已提供完整上下文且带推理强度时不再问 OpenRouter；
         // 缺上下文或推理强度时继续用 OpenRouter 补齐，避免只能拿到默认 low~ultra。
@@ -186,7 +195,10 @@ export function ModelMetadataEditor({
           });
           if (request.current !== requestId) return;
           if (fetched) remoteFetched = mergeMetadata(providerFetched, fetched);
-          if (remoteFetched?.efforts?.length) reportEfforts(remoteFetched.efforts);
+          if (remoteFetched?.efforts?.length) {
+            void recordModelEfforts(ctx, effectiveProviderId, modelId, remoteFetched.efforts);
+            reportEfforts(remoteFetched.efforts);
+          }
         }
         if (remoteFetched) {
           await writeCachedModelMetadata(ctx, effectiveProviderId, modelId, remoteFetched);
@@ -226,15 +238,33 @@ export function ModelMetadataEditor({
       setResult({ ok: false, text });
       onStatus(text);
     } finally {
-      if (request.current === requestId) setLoading(false);
+      if (request.current === requestId) {
+        if (force) manualQueryActive.current = false;
+        setLoading(false);
+      }
     }
   }
 
   useEffect(() => {
+    prevNativeSignature.current = nativeSignature;
+    manualQueryActive.current = false;
     void autoFill(false);
-    return () => { request.current += 1; };
+    return () => {
+      request.current += 1;
+      manualQueryActive.current = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [engine, providerId, channel?.id, channel?.baseUrl, hostModelId, modelId, nativeModels]);
+  }, [engine, providerId, channel?.id, channel?.baseUrl, hostModelId, modelId]);
+
+  useEffect(() => {
+    if (prevNativeSignature.current === nativeSignature) return;
+    prevNativeSignature.current = nativeSignature;
+    // 后台刷新 nativeModels 目录时，绝不能打断用户正在进行中的主动查询。
+    if (!manualQueryActive.current) {
+      void autoFill(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nativeSignature]);
 
   const save = async () => {
     const contextWindow = metadataValue(contextInput);

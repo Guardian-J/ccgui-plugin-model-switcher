@@ -10,6 +10,7 @@ import type {
 import {
   DEFAULT_PI_FAMILY_API,
   EMPTY_CHANNEL_FORM,
+  clampEffortToLevels,
   isPiFamilyApiProtocol,
 } from "../types";
 import {
@@ -50,7 +51,11 @@ import {
 import { fetchModelsFromProvider, loadNativeChannelModels } from "../api";
 import { invokeHost } from "../host-transport";
 import { clearChannelContextOverrides, clearModelContextOverride, writeModelContextOverride } from "../model-context-override";
-import { normalizeMetadataModelId, readCachedModelEffortsSync } from "../model-metadata";
+import {
+  findNativeModelForChannel,
+  readCachedModelEffortsSync,
+  subscribeModelEfforts,
+} from "../model-metadata";
 import {
   ProjectEngineIcon,
   RefreshIcon,
@@ -165,6 +170,8 @@ export function CliModelFlyoutMenu({
     key: string;
     levels?: readonly EffortLevel[];
   } | null>(null);
+  const [, setEffortsRevision] = useState(0);
+  useEffect(() => subscribeModelEfforts(() => setEffortsRevision((n) => n + 1)), []);
   const [pendingDeleteModel, setPendingDeleteModel] = useState<string | null>(null);
   const [showAddChannel, setShowAddChannel] = useState(false);
   const [channelForm, setChannelForm] = useState({ ...EMPTY_CHANNEL_FORM });
@@ -634,27 +641,30 @@ export function CliModelFlyoutMenu({
       ? `${qualified}[1m]`
       : qualified;
   })();
+  const channelProviderId = activeChannel
+    ? (activeChannel.isPlugin ? pluginProviderId(activeChannel.id) : activeChannel.id)
+    : (state.activeChannelType === "plugin" && state.activePluginChannelId
+        ? pluginProviderId(state.activePluginChannelId)
+        : (state.selectedProviderId || currentChannelId || ""));
+  const isScopedChannel = Boolean(channelProviderId && channelProviderId !== NATIVE_PROVIDER_ID);
+  const resolveModelEfforts = (rawModelId: string): readonly EffortLevel[] | undefined => {
+    const bare = displayEngineModel(activeEngine, activeChannel, rawModelId.replace(/\[1m\]$/i, ""));
+    if (!bare) return undefined;
+    const matchedNative = findNativeModelForChannel(nativeModels, bare, channelProviderId);
+    const targetProvider = isScopedChannel ? channelProviderId : (matchedNative?.provider || channelProviderId);
+    return readCachedModelEffortsSync(targetProvider, bare);
+  };
   const effortLevelsKey = JSON.stringify([
     activeEngine,
-    activeChannel?.id ?? "",
+    channelProviderId,
     activeChannel?.baseUrl ?? "",
     hostSelectedModel,
   ]);
-  const normalizedBareModel = normalizeMetadataModelId(bareSelectedModel);
-  const metadataNative = bareSelectedModel && normalizedBareModel
-    ? nativeModels.find((model) => {
-        const candidate = normalizeMetadataModelId(model.id);
-        return candidate === normalizedBareModel || candidate.endsWith(`/${normalizedBareModel}`);
-      })
-    : undefined;
-  const metadataProviderId = metadataNative?.provider
-    || (activeChannel?.isPlugin ? pluginProviderId(activeChannel.id) : activeChannel?.id ?? "");
-  const cachedEfforts = bareSelectedModel
-    ? readCachedModelEffortsSync(metadataProviderId, bareSelectedModel)
-    : undefined;
-  const effortLevels = effortLevelsState?.key === effortLevelsKey && effortLevelsState.levels?.length
-    ? effortLevelsState.levels
-    : cachedEfforts;
+  const cachedEfforts = bareSelectedModel ? resolveModelEfforts(bareSelectedModel) : undefined;
+  const effortLevels = cachedEfforts
+    ?? (effortLevelsState?.key === effortLevelsKey && effortLevelsState.levels?.length
+      ? effortLevelsState.levels
+      : undefined);
   const nativeIds = nativeActive ? nativeModels.map((model) => model.id) : undefined;
   const compatibilityFor = (model: string) => {
     const cleanId = model.replace(/\[1m\]$/i, "");
@@ -713,7 +723,14 @@ export function CliModelFlyoutMenu({
       if (activeChannel && targetModel) {
         await ensurePiFamilyModelConfigured(activeEngine, activeChannel, targetModel);
         if (activeEngine === "omp" || activeEngine === "pi") {
-          await updatePiFamilyModelEffort(activeEngine, activeChannel, targetModel, nextState.effort, nextState.enable1MContext);
+          await updatePiFamilyModelEffort(
+            activeEngine,
+            activeChannel,
+            targetModel,
+            nextState.effort,
+            nextState.enable1MContext,
+            resolveModelEfforts(targetModel),
+          );
         }
       }
       guardSession();
@@ -793,6 +810,10 @@ export function CliModelFlyoutMenu({
   };
 
   const handleSelectModel = async (modelId: string) => {
+    const targetEfforts = resolveModelEfforts(modelId);
+    const nextEffort = targetEfforts?.length
+      ? clampEffortToLevels(state.effort || "high", targetEfforts)
+      : state.effort;
     if (busy || selectionPending.current) {
       const currentProvider = state.selectedProviderId || currentChannelId || "";
       queuedModelRef.current = {
@@ -801,11 +822,19 @@ export function CliModelFlyoutMenu({
         modelId,
       };
       const cleanModel = displayEngineModel(activeEngine, activeChannel, modelId);
-      setState((prev) => ({ ...prev, selectedCli: activeEngine, selectedModel: cleanModel }));
+      setState((prev) => ({
+        ...prev,
+        selectedCli: activeEngine,
+        selectedModel: cleanModel,
+        effort: nextEffort,
+      }));
       return;
     }
     queuedModelRef.current = null;
-    await commitSelection({ ...state, selectedCli: activeEngine, selectedModel: modelId }, { silent: true });
+    await commitSelection(
+      { ...state, selectedCli: activeEngine, selectedModel: modelId, effort: nextEffort },
+      { silent: true },
+    );
   };
 
   useEffect(() => {
@@ -815,7 +844,14 @@ export function CliModelFlyoutMenu({
     queuedModelRef.current = null;
     const currentProvider = state.selectedProviderId || currentChannelId || "";
     if (queued.engine !== activeEngine || queued.providerId !== currentProvider) return;
-    void commitSelection({ ...state, selectedCli: activeEngine, selectedModel: queued.modelId }, { silent: true });
+    const targetEfforts = resolveModelEfforts(queued.modelId);
+    const nextEffort = targetEfforts?.length
+      ? clampEffortToLevels(latestStateRef.current.effort || "high", targetEfforts)
+      : latestStateRef.current.effort;
+    void commitSelection(
+      { ...latestStateRef.current, selectedCli: activeEngine, selectedModel: queued.modelId, effort: nextEffort },
+      { silent: true },
+    );
   }, [queueDrainTick, busy]);
   const handleEffortChange = async (effort: EffortLevel) => {
     if (sessionDisplay) {
@@ -1772,7 +1808,7 @@ export function CliModelFlyoutMenu({
                   ctx={ctx}
                   engine={activeEngine}
                   channel={activeChannel}
-                  providerId={activeChannel?.isPlugin ? pluginProviderId(activeChannel.id) : activeChannel?.id ?? ""}
+                  providerId={channelProviderId}
                   hostModelId={hostSelectedModel}
                   modelId={bareSelectedModel}
                   nativeModels={nativeModels}
@@ -1780,9 +1816,16 @@ export function CliModelFlyoutMenu({
                     setStatusMsg(message);
                     setTimeout(() => setStatusMsg((current) => current === message ? null : current), 2000);
                   }}
-                  onSaved={() => {
+                  onSaved={(savedMeta) => {
                     invalidateNativeCatalogCache(activeEngine);
                     void loadChannels(activeEngine);
+                    if (savedMeta.efforts?.length && !busy && !selectionPending.current) {
+                      const currentEffort = latestStateRef.current.effort || "high";
+                      const clamped = clampEffortToLevels(currentEffort, savedMeta.efforts);
+                      if (clamped !== currentEffort) {
+                        void handleEffortChange(clamped);
+                      }
+                    }
                   }}
                   onEffortsChange={(levels) => {
                     setEffortLevelsState({ key: effortLevelsKey, levels });

@@ -1,5 +1,5 @@
 import { React, useEffect, useMemo, useRef, useState } from "../react-context";
-import { EFFORT_LEVELS, normalizeEffortLevels, type EffortLevel } from "../types";
+import { EFFORT_LEVELS, clampEffortToLevels, normalizeEffortLevels, type EffortLevel } from "../types";
 import { EffortSlider } from "./EffortSlider";
 
 interface Props {
@@ -77,17 +77,16 @@ export function EffortSection({
   enable1M,
   onToggle1M,
 }: Props) {
-  const levels = useMemo<readonly EffortLevel[]>(() => {
-    const queried = normalizeEffortLevels(efforts);
-    if (!queried) return EFFORT_LEVELS;
-    if (queried.includes(effort)) return queried;
-    // 保留当前正在生效的档位，避免查询结果缺少该档位时滑块位置与显示值失真。
-    return EFFORT_LEVELS.filter((level) => queried.includes(level) || level === effort);
-  }, [efforts, effort]);
-  const state = useEffortState(effort, disabled, levels);
+  const levels = useMemo<readonly EffortLevel[]>(
+    () => normalizeEffortLevels(efforts) ?? EFFORT_LEVELS,
+    [efforts],
+  );
+  const effectiveEffort = clampEffortToLevels(effort, levels);
+  const state = useEffortState(effectiveEffort, disabled, levels);
   const { reducedMotion, visible } = useMediaQueries();
 
-  const position = state.preview ?? state.savedIndex;
+  const maxIndex = Math.max(0, levels.length - 1);
+  const position = Math.max(0, Math.min(maxIndex, state.preview ?? state.savedIndex));
   const index = Math.round(position);
   const dragging = state.pointer.current !== null;
   const isMax = levels.length > 1 && index === levels.length - 1 && !dragging && !state.keyboard.current && !state.pending;
@@ -113,8 +112,9 @@ export function EffortSection({
 
   const commit = async () => {
     if (state.saving.current) return;
-    const next = Math.round(state.draft.current);
-    if (disabled || next === state.savedIndex) {
+    const next = Math.max(0, Math.min(maxIndex, Math.round(state.draft.current)));
+    const targetLevel = levels[next];
+    if (disabled || !targetLevel || targetLevel === effort) {
       cancelPreview();
       return;
     }
@@ -123,7 +123,7 @@ export function EffortSection({
     state.saving.current = true;
     state.setPending(true);
     try {
-      await onChange(levels[next]);
+      await onChange(targetLevel);
     } catch (error) {
       state.setSaveError(error instanceof Error ? error.message : "推理强度保存失败，请重试");
     } finally {

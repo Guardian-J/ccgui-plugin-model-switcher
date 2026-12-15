@@ -143,6 +143,15 @@ async function flushMicrotasks(rounds = 6) {
   }
 }
 
+/** 固定微任务轮次在并行测试负载下会偶发不足，落盘断言改用 vi.waitFor 轮询。 */
+async function expectModelCommitted(model: string) {
+  await vi.waitFor(() => {
+    expect(mocks.applyModelSelectionToHost).toHaveBeenCalledWith(
+      expect.objectContaining({ engine: "omp", model }),
+    );
+  }, { timeout: 3_000 });
+}
+
 describe("CliModelFlyoutMenu 单次点击选模型回归", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -201,14 +210,7 @@ describe("CliModelFlyoutMenu 单次点击选模型回归", () => {
 
     // 3. 放行渠道切换，排队的 model-b1 应自动提交到宿主，无需点第二次
     channelGate.resolve();
-    await flushMicrotasks(10);
-
-    expect(mocks.applyModelSelectionToHost).toHaveBeenCalledWith(
-      expect.objectContaining({
-        engine: "omp",
-        model: "plugin_model-switcher_chB/model-b1",
-      }),
-    );
+    await expectModelCommitted("plugin_model-switcher_chB/model-b1");
 
     await act(async () => {
       root.unmount();
@@ -268,8 +270,13 @@ describe("CliModelFlyoutMenu 单次点击选模型回归", () => {
   });
 
   it("已缓存的推理强度在模型切换首帧即覆盖默认 low~ultra", async () => {
-    const cacheKey = "ccgui.model-switcher.efforts-v1:model-metadata:plugin_model-switcher_chA:model-a1";
-    localStorage.setItem(cacheKey, JSON.stringify({ efforts: ["low", "high"], fetchedAt: Date.now() }));
+    localStorage.setItem(
+      "ccgui.model-switcher.model-efforts:v1",
+      JSON.stringify({
+        "model-metadata:plugin_model-switcher_chA:model-a1": ["low", "high"],
+        "model-metadata:plugin_model-switcher_chA:model-a2": ["low", "medium", "high"],
+      }),
+    );
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -278,7 +285,7 @@ describe("CliModelFlyoutMenu 单次点击选模型回归", () => {
       root.render(
         realReact.createElement(CliModelFlyoutMenu, {
           ctx,
-          state: makeInitialState(),
+          state: { ...makeInitialState(), effort: "ultra" },
           triggerRef: { current: null },
           onSave: mocks.onSave,
           onClose: vi.fn(),
@@ -286,13 +293,39 @@ describe("CliModelFlyoutMenu 单次点击选模型回归", () => {
       );
     });
 
+    // 首帧即严格按 ["low","high"] 渲染 2 档（不再把不支持的 ultra 塞回滑块）
     const range = container.querySelector<HTMLInputElement>('input[type="range"]');
     expect(range?.max).toBe("1");
     expect(container.querySelector("output")?.textContent).toBe("high");
 
+    // 切换到支持 ["low","medium","high"] 的 model-a2 时，自动把 ultra 收敛为 high 提交
+    const modelA2Btn = Array.from(container.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("model-a2"),
+    );
+    expect(modelA2Btn).toBeDefined();
+    await act(async () => {
+      modelA2Btn!.click();
+    });
     await flushMicrotasks();
-    expect(container.querySelector<HTMLInputElement>('input[type="range"]')?.max).toBe("1");
-    localStorage.removeItem(cacheKey);
+
+    expect(container.querySelector<HTMLInputElement>('input[type="range"]')?.max).toBe("2");
+    expect(mocks.applyModelSelectionToHost).toHaveBeenCalledWith(
+      expect.objectContaining({
+        engine: "omp",
+        model: "plugin_model-switcher_chA/model-a2",
+        effort: "high",
+      }),
+    );
+    expect(mocks.updatePiFamilyModelEffort).toHaveBeenCalledWith(
+      "omp",
+      expect.anything(),
+      "model-a2",
+      "high",
+      false,
+      ["low", "medium", "high"],
+    );
+
+    localStorage.removeItem("ccgui.model-switcher.model-efforts:v1");
     await act(async () => {
       root.unmount();
     });

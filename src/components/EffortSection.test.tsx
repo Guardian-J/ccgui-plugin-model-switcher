@@ -46,11 +46,35 @@ describe("EffortSection 模型推理强度覆盖", () => {
     act(() => root.unmount());
   });
 
-  it("查询结果缺少当前档位时保留当前档位显示，避免滑块位置失真", () => {
-    const { host, root } = renderEffort({ effort: "low", efforts: ["high", "max"] });
+  it("查询结果不含当前档位时严格只展示查询档位，并收敛到最近的支持档位", () => {
+    const { host, root } = renderEffort({
+      effort: "ultra",
+      efforts: ["low", "medium", "high", "xhigh"],
+    });
     const range = host.querySelector<HTMLInputElement>('input[type="range"]');
-    expect(range?.max).toBe("2");
-    expect(host.querySelector("output")?.textContent).toBe("low");
+    expect(range?.max).toBe("3");
+    expect(host.querySelectorAll(".ms-effort-ticks span")).toHaveLength(4);
+    expect(host.querySelector("output")?.textContent).toBe("xhigh");
+    act(() => root.unmount());
+  });
+
+  it("当前档位低于查询档位下限时收敛到最低支持档位，且点击可提交生效", () => {
+    const onChange = vi.fn(() => true);
+    const { host, root } = renderEffort({
+      effort: "low",
+      efforts: ["high", "max"],
+      onChange,
+    });
+    const range = host.querySelector<HTMLInputElement>('input[type="range"]');
+    expect(range?.max).toBe("1");
+    expect(host.querySelectorAll(".ms-effort-ticks span")).toHaveLength(2);
+    expect(host.querySelector("output")?.textContent).toBe("high");
+    range!.setPointerCapture = vi.fn();
+    act(() => {
+      range!.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+      range!.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, button: 0 }));
+    });
+    expect(onChange).toHaveBeenCalledWith("high");
     act(() => root.unmount());
   });
 });

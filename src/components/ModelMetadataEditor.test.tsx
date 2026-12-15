@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as realReact from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import { act } from "react";
 import { initReact } from "../react-context";
 import { ModelMetadataEditor } from "./ModelMetadataEditor";
@@ -15,6 +15,8 @@ const {
   queryProviderMetadata,
   readCachedMetadata,
   writeCachedMetadata,
+  readSyncEfforts,
+  recordEfforts,
   readOverride,
   writeOverride,
   clearOverride,
@@ -26,25 +28,34 @@ const {
   queryProviderMetadata: vi.fn(),
   readCachedMetadata: vi.fn(),
   writeCachedMetadata: vi.fn(),
+  readSyncEfforts: vi.fn(),
+  recordEfforts: vi.fn(),
   readOverride: vi.fn(),
   writeOverride: vi.fn(),
   clearOverride: vi.fn(),
 }));
 
 vi.mock("../system-bridge", () => ({
+  NATIVE_PROVIDER_ID: "__native__",
   readPiFamilyModelMetadata: readPiMetadata,
   updatePiFamilyModelMetadata: writePiMetadata,
   clearPiFamilyModelMetadata: clearPiMetadata,
 }));
 
-vi.mock("../model-metadata", () => ({
-  modelMetadataCacheKey: (providerId: string, modelId: string) => `${providerId}/${modelId}`,
-  normalizeMetadataModelId: (modelId: string) => modelId.toLowerCase(),
-  queryModelMetadata: queryMetadata,
-  queryProviderModelMetadata: queryProviderMetadata,
-  readCachedModelMetadata: readCachedMetadata,
-  writeCachedModelMetadata: writeCachedMetadata,
-}));
+vi.mock("../model-metadata", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    modelMetadataCacheKey: (providerId: string, modelId: string) => `${providerId}/${modelId}`,
+    normalizeMetadataModelId: (modelId: string) => modelId.toLowerCase(),
+    queryModelMetadata: queryMetadata,
+    queryProviderModelMetadata: queryProviderMetadata,
+    readCachedModelMetadata: readCachedMetadata,
+    writeCachedModelMetadata: writeCachedMetadata,
+    readCachedModelEffortsSync: readSyncEfforts,
+    recordModelEfforts: recordEfforts,
+  };
+});
 
 vi.mock("../model-context-override", () => ({
   readModelContextOverride: readOverride,
@@ -126,6 +137,8 @@ describe("ModelMetadataEditor", () => {
     queryProviderMetadata.mockReset();
     readCachedMetadata.mockReset();
     writeCachedMetadata.mockReset();
+    readSyncEfforts.mockReset();
+    recordEfforts.mockReset();
     readOverride.mockReset();
     writeOverride.mockReset();
     clearOverride.mockReset();
@@ -136,6 +149,8 @@ describe("ModelMetadataEditor", () => {
     queryProviderMetadata.mockResolvedValue(null);
     readCachedMetadata.mockResolvedValue(null);
     writeCachedMetadata.mockResolvedValue(undefined);
+    readSyncEfforts.mockReturnValue(undefined);
+    recordEfforts.mockResolvedValue(undefined);
     readOverride.mockResolvedValue(undefined);
     writeOverride.mockResolvedValue(undefined);
     clearOverride.mockResolvedValue(undefined);
@@ -359,6 +374,90 @@ describe("ModelMetadataEditor", () => {
         efforts: ["low", "medium", "high"],
       });
     });
+  });
+
+  it("OMP 多渠道存在同名模型时，不被其他渠道的 native.provider 劫持缓存键", async () => {
+    queryMetadata.mockResolvedValue({
+      contextWindow: 1_048_576,
+      maxTokens: 943_718,
+      efforts: ["low", "medium", "high", "xhigh"],
+    });
+    let host!: HTMLElement;
+    await act(async () => {
+      host = renderEditor({
+        ctx: {} as PluginContext,
+        engine: "omp",
+        channel: { id: "custom_sta1n", isPlugin: true },
+        providerId: "plugin_model-switcher_custom_sta1n",
+        hostModelId: "plugin_model-switcher_custom_sta1n/gemini-4-neon",
+        modelId: "gemini-4-neon",
+        nativeModels: [
+          { id: "plugin_model-switcher_custom_old/gemini-4-neon", provider: "plugin_model-switcher_custom_old", contextWindow: 200_000 },
+        ],
+        onStatus: vi.fn(),
+        onSaved: vi.fn(),
+      }).host;
+    });
+
+    await triggerQuery(host);
+
+    expect(queryMetadata).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      providerId: "plugin_model-switcher_custom_sta1n",
+      modelId: "gemini-4-neon",
+    }));
+    expect(writeCachedMetadata).toHaveBeenCalledWith(
+      expect.anything(),
+      "plugin_model-switcher_custom_sta1n",
+      "gemini-4-neon",
+      expect.objectContaining({ efforts: ["low", "medium", "high", "xhigh"] }),
+    );
+  });
+
+  it("后台刷新 nativeModels 引用不会打断进行中的主动查询", async () => {
+    const queryGate = deferred<{ contextWindow: number; maxTokens: number; efforts: string[] }>();
+    queryMetadata.mockReturnValueOnce(queryGate.promise);
+    const onEffortsChange = vi.fn();
+    const onSaved = vi.fn();
+    const baseProps: EditorProps = {
+      ctx: {} as PluginContext,
+      engine: "omp",
+      channel: { id: "custom_sta1n", isPlugin: true },
+      providerId: "plugin_model-switcher_custom_sta1n",
+      hostModelId: "plugin_model-switcher_custom_sta1n/gemini-4-neon",
+      modelId: "gemini-4-neon",
+      nativeModels: [],
+      onStatus: vi.fn(),
+      onSaved,
+      onEffortsChange,
+    };
+    let host!: HTMLElement;
+    let root!: Root;
+    await act(async () => {
+      ({ host, root } = renderEditor(baseProps));
+    });
+
+    await triggerQuery(host);
+
+    // 模拟后台目录刷新（新数组引用，含别的渠道模型）
+    await act(async () => {
+      root.render(realReact.createElement(ModelMetadataEditor, {
+        ...baseProps,
+        nativeModels: [{ id: "plugin_model-switcher_other/foo", provider: "plugin_model-switcher_other", contextWindow: 200_000 }],
+      }));
+    });
+
+    await act(async () => {
+      queryGate.resolve({
+        contextWindow: 1_048_576,
+        maxTokens: 943_718,
+        efforts: ["low", "medium", "high", "xhigh"],
+      });
+    });
+
+    expect(onEffortsChange).toHaveBeenLastCalledWith(["low", "medium", "high", "xhigh"]);
+    expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({
+      efforts: ["low", "medium", "high", "xhigh"],
+    }));
   });
 
   it("输入查询用指定模型名查 OpenRouter 并写入窗口参数", async () => {

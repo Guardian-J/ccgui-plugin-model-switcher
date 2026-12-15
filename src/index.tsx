@@ -5,14 +5,46 @@ import type { PluginState } from "./types";
 import { CliModelFlyoutMenu } from "./components/CliModelFlyoutMenu";
 import { GuiThemeManager } from "./theme-manager";
 import { ProjectEngineIcon, inferModelEngine } from "./icons";
-import { CLI_DISPLAY_NAMES, prefetchSystemSnapshot, repairUnsupportedIndependentChannels, updatePiFamilyModelEffort } from "./system-bridge";
+import { CLI_DISPLAY_NAMES, pluginProviderId, prefetchSystemSnapshot, repairUnsupportedIndependentChannels, updatePiFamilyModelEffort } from "./system-bridge";
 import { DEFAULT_STATE } from "./constants";
 import { resolveSessionRecovery, useSessionDisplay, withSessionDisplay } from "./session-display";
 import { findBuiltinTriggerButton, applyChannelSelectionToHost, applyModelSelectionToHost, disposeDeferredSelections, flushDeferredSelectionsFor, getDeferredSelectionFor, isHostSelectionSwitching, normalizeEffort, repairLegacyContextSelections, subscribeDeferredSelections } from "./sync-host";
 import { compactPluginModelLabel, installCompactModelLabels } from "./model-display";
+import { hydrateModelEfforts, migrateLegacyModelEfforts, readCachedModelEffortsSync } from "./model-metadata";
 import { disposeHostTransport } from "./host-transport";
 import { withRemoteStorage } from "./remote-storage";
 import { SEND_BLOCKED_TIP, SEND_GUARD_CSS, installComposerSendGuard, isModelRequiredBlocked } from "./send-guard";
+
+function collectStateModelPairs(saved: PluginState): Array<{ providerId: string; modelId: string }> {
+  const pairs: Array<{ providerId: string; modelId: string }> = [];
+  const push = (providerId: string | undefined, rawModel: string | undefined) => {
+    const provider = (providerId || "").trim();
+    const raw = (rawModel || "").trim().replace(/\[1m\]$/i, "");
+    if (!provider || !raw) return;
+    const prefix = `${provider}/`;
+    const bare = raw.startsWith(prefix) ? raw.slice(prefix.length) : raw;
+    if (bare) pairs.push({ providerId: provider, modelId: bare });
+  };
+  push(saved.selectedProviderId, saved.selectedModel);
+  for (const rec of Object.values(saved.sessionChannels || {})) {
+    push(rec.selectedProviderId, rec.selectedModel);
+  }
+  const pluginIdsByEngine = new Map<string, Set<string>>();
+  for (const [engine, list] of Object.entries(saved.pluginChannels || {})) {
+    pluginIdsByEngine.set(engine, new Set((list || []).map((c) => c.id)));
+  }
+  for (const [channelKey, models] of Object.entries(saved.customModels || {})) {
+    const colon = channelKey.indexOf(":");
+    const engine = colon >= 0 ? channelKey.slice(0, colon) : "";
+    const rawChannelId = colon >= 0 ? channelKey.slice(colon + 1) : channelKey;
+    const isPlugin = rawChannelId.startsWith("custom_") || Boolean(pluginIdsByEngine.get(engine)?.has(rawChannelId));
+    const providerId = isPlugin ? pluginProviderId(rawChannelId) : rawChannelId;
+    for (const model of models || []) {
+      push(providerId, model);
+    }
+  }
+  return pairs;
+}
 
 /**
  * CC GUI 插件入口：模型与供应商切换助手 (原生样式对齐 + GUI 美化扩展)
@@ -45,12 +77,15 @@ export default function activate(ctx: PluginContext): Disposer {
   let alive = true;
 
   const stateStore = createStateStore({ ...DEFAULT_STATE }, (next) => ctx.storage.set("state", next));
+  // 尽早一次性预热全部模型推理强度到内存/localStorage，打开弹窗与切模型首帧即可命中。
+  void hydrateModelEfforts(ctx);
 
   ctx.storage
     .get<PluginState>("state")
     .then((saved) => {
       if (!alive) return;
       stateStore.hydrate(saved ? { ...DEFAULT_STATE, ...saved } : null);
+      if (saved) void migrateLegacyModelEfforts(ctx, collectStateModelPairs(saved));
       if (saved?.enableTheme === true) void themeManager.init();
     })
     .catch((err) => {
@@ -121,7 +156,24 @@ export default function activate(ctx: PluginContext): Disposer {
           if (plan.hostModel !== undefined || plan.effort) {
             if (cancelled || prevStableKey.current !== stableKey) return;
             if ((plan.engine === "omp" || plan.engine === "pi") && plan.hostModel && plan.effort) {
-              await updatePiFamilyModelEffort(plan.engine, plan.channelRef, plan.hostModel, plan.effort, plan.enable1M).catch(() => {});
+              const recoveryProvider = plan.channelRef?.isPlugin
+                ? pluginProviderId(plan.channelRef.id)
+                : (plan.channelRef?.id || plan.providerId || "");
+              const recoveryPrefix = recoveryProvider ? `${recoveryProvider}/` : "";
+              const recoveryBare = recoveryPrefix && plan.hostModel.startsWith(recoveryPrefix)
+                ? plan.hostModel.slice(recoveryPrefix.length)
+                : plan.hostModel;
+              const recoveryEfforts = recoveryProvider
+                ? readCachedModelEffortsSync(recoveryProvider, recoveryBare)
+                : undefined;
+              await updatePiFamilyModelEffort(
+                plan.engine,
+                plan.channelRef,
+                plan.hostModel,
+                plan.effort,
+                plan.enable1M,
+                recoveryEfforts,
+              ).catch(() => {});
             }
             await applyModelSelectionToHost({
               engine: plan.engine,

@@ -1,5 +1,5 @@
 import type { CliEngineId, CustomPluginChannel, SystemProviderChannel, PiFamilyApiProtocol, EffortLevel } from "./types";
-import { DEFAULT_PI_FAMILY_API, isPiFamilyApiProtocol } from "./types";
+import { DEFAULT_PI_FAMILY_API, clampEffortToLevels, isPiFamilyApiProtocol, normalizeEffortLevels } from "./types";
 import type { PluginContext } from "./ccgui-plugin";
 import { enqueueSerial, invokeHost as invokeTauri, isRemoteHost } from "./host-transport";
 import {
@@ -9,6 +9,7 @@ import {
   removePiFamilyProviderText,
   upsertPiFamilyProviderText,
   normalizeThinking,
+  resolvePiFamilyThinkingMode,
   type PiFamilyModelItem,
   type PiFamilyProviderPatch,
 } from "./pi-family-parser";
@@ -1272,8 +1273,23 @@ export async function ensurePiFamilyModelConfigured(
     }
   });
 }
+const PI_FAMILY_DEFAULT_EFFORTS: readonly EffortLevel[] = ["low", "medium", "high", "xhigh", "max"];
+
+function toPiFamilyEfforts(value: unknown): EffortLevel[] | undefined {
+  const normalized = normalizeEffortLevels(value);
+  if (!normalized) return undefined;
+  const present = new Set<EffortLevel>();
+  for (const level of normalized) {
+    present.add(level === "ultra" ? "max" : level);
+  }
+  const ordered = PI_FAMILY_DEFAULT_EFFORTS.filter((level) => present.has(level));
+  return ordered.length > 0 ? ordered : undefined;
+}
+
 function hasModelMetadata(metadata: ModelMetadata): boolean {
-  return metadataValue(metadata.contextWindow) !== undefined || metadataValue(metadata.maxTokens) !== undefined;
+  return metadataValue(metadata.contextWindow) !== undefined
+    || metadataValue(metadata.maxTokens) !== undefined
+    || toPiFamilyEfforts(metadata.efforts) !== undefined;
 }
 
 function metadataValue(value: unknown): number | undefined {
@@ -1284,9 +1300,11 @@ function applyMetadataFields(
   model: PiFamilyModelItem,
   metadata: ModelMetadata,
   overwrite: boolean,
+  api: PiFamilyApiProtocol,
 ): ModelMetadata {
   const contextWindow = metadataValue(metadata.contextWindow);
   const maxTokens = metadataValue(metadata.maxTokens);
+  const queriedEfforts = toPiFamilyEfforts(metadata.efforts);
   const currentContextWindow = metadataValue(model.contextWindow);
   const currentMaxTokens = metadataValue(model.maxTokens);
 
@@ -1301,11 +1319,42 @@ function applyMetadataFields(
     model.maxTokens = currentMaxTokens;
   }
 
+  let effectiveEfforts: EffortLevel[] | undefined;
+  if (queriedEfforts) {
+    const currentThinking = "thinking" in model && model.thinking !== undefined
+      ? normalizeThinking(model.thinking, api, model.id)
+      : null;
+    const currentEfforts = currentThinking ? toPiFamilyEfforts(currentThinking.efforts) : undefined;
+    if (overwrite || !currentEfforts) {
+      const mode = currentThinking && typeof currentThinking.mode === "string"
+        ? currentThinking.mode
+        : resolvePiFamilyThinkingMode(api, model.id);
+      const rawDefault = currentThinking && typeof currentThinking.defaultLevel === "string"
+        ? normalizeEffortLevels([currentThinking.defaultLevel])?.[0]
+        : undefined;
+      const clampedDefault = clampEffortToLevels(
+        rawDefault === "ultra" ? "max" : (rawDefault ?? "high"),
+        queriedEfforts,
+      );
+      model.reasoning = true;
+      model.thinking = {
+        ...(currentThinking ?? {}),
+        mode,
+        defaultLevel: clampedDefault,
+        efforts: queriedEfforts,
+      };
+      effectiveEfforts = queriedEfforts;
+    } else {
+      effectiveEfforts = currentEfforts;
+    }
+  }
+
   const effectiveContextWindow = metadataValue(model.contextWindow);
   const effectiveMaxTokens = metadataValue(model.maxTokens);
   return {
     ...(effectiveContextWindow !== undefined ? { contextWindow: effectiveContextWindow } : {}),
     ...(effectiveMaxTokens !== undefined ? { maxTokens: effectiveMaxTokens } : {}),
+    ...(effectiveEfforts ? { efforts: effectiveEfforts } : {}),
   };
 }
 
@@ -1354,17 +1403,17 @@ export async function updatePiFamilyModelMetadata(
       const providers = parsePiFamilyProviders(text, format);
       const existing = providers[id];
       if (!existing) return null;
+      const resolvedApi = isPiFamilyApiProtocol(existing.api || channel.api || "")
+        ? ((existing.api || channel.api) as PiFamilyApiProtocol)
+        : DEFAULT_PI_FAMILY_API;
       let effective: ModelMetadata | null = null;
       const models = existing.models.map((model) => {
         if (model.id !== bareModel) return model;
         const next = { ...model };
-        effective = applyMetadataFields(next, metadata, overwrite);
+        effective = applyMetadataFields(next, metadata, overwrite, resolvedApi);
         return next;
       });
       if (!effective) return null;
-      const resolvedApi = isPiFamilyApiProtocol(existing.api || channel.api || "")
-        ? ((existing.api || channel.api) as PiFamilyApiProtocol)
-        : DEFAULT_PI_FAMILY_API;
       const patch: PiFamilyProviderPatch = {
         name: existing.name || channel.name || channel.id,
         baseUrl: normalizePiFamilyBaseUrl(existing.baseUrl || channel.baseUrl || "", resolvedApi),
@@ -1446,6 +1495,7 @@ export async function updatePiFamilyModelEffort(
   modelId: string,
   effort: EffortLevel,
   enable1M?: boolean,
+  supportedEfforts?: readonly EffortLevel[],
 ): Promise<void> {
   if (!channel || !channel.id || !modelId) return;
   const bareModel = displayEngineModel(engine, channel, modelId).trim();
@@ -1470,11 +1520,17 @@ export async function updatePiFamilyModelEffort(
           : "effort";
       const target1MContext = (bareModel.toLowerCase().includes("gemini") || bareModel.toLowerCase().includes("kimi")) ? 1048576 : 1000000;
       // OMP / PI 原生最高思考级别为 "max"（仅接受 minimal/low/medium/high/xhigh/max）。
-      // Google 协议的 mapEffortToGoogleThinkingLevel 会把 xhigh/max 映射为 HIGH，
-      // efforts 必须保留完整档位否则 requireSupportedEffort 在用户选 xhigh/max 时会报错。
-      const targetEffortLevel = (effort === "ultra" && (engine === "omp" || engine === "pi")) ? "max" : effort;
-      const efforts = ["low", "medium", "high", "xhigh", "max"];
+      // 已查询到模型专属档位时优先使用并同步保留在 models.yml；未查询时保留现有或兜底 5 档。
+      const explicitEfforts = toPiFamilyEfforts(supportedEfforts);
+      const rawTargetEffort: EffortLevel = effort === "ultra" ? "max" : effort;
       const patchModel = (m: PiFamilyModelItem): PiFamilyModelItem => {
+        const existingThinking = "thinking" in m && m.thinking !== undefined
+          ? normalizeThinking(m.thinking, resolvedApi, m.id)
+          : null;
+        const efforts = explicitEfforts
+          ?? (existingThinking ? toPiFamilyEfforts(existingThinking.efforts) : undefined)
+          ?? [...PI_FAMILY_DEFAULT_EFFORTS];
+        const targetEffortLevel = clampEffortToLevels(rawTargetEffort, efforts);
         const updated: PiFamilyModelItem = {
           ...m,
           reasoning: true,
