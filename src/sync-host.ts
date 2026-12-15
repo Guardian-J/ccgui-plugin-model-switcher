@@ -177,6 +177,27 @@ function extractSessionLastUsedFromProps(props: Record<string, unknown>): {
   return lastUsedModel || lastUsedEffort ? { lastUsedModel, lastUsedEffort } : null;
 }
 
+/**
+ * 宿主 SessionTimeline 用 keep-alive 在 DOM 里同时保活最多 4 个最近标签页
+ * （KeptSessionTimeline / MessageTimeline 传入 visible={false}，外层 div 标 aria-hidden="true"），
+ * 且按首次打开顺序固定排列。扫描 Fiber 时必须跳过隐藏子树，避免抓到旧页签的
+ * streaming=false 或历史模型/档位。
+ */
+function isHiddenTimelineFiber(node: { memoizedProps?: Record<string, unknown> }): boolean {
+  const props = node.memoizedProps;
+  if (!props || typeof props !== "object") return false;
+  if (props.visible === false) return true;
+  const ariaHidden = props["aria-hidden"];
+  return ariaHidden === true || ariaHidden === "true";
+}
+
+function isHiddenDomElement(el: Element): boolean {
+  if (typeof el.closest === "function" && el.closest('[aria-hidden="true"], .invisible')) {
+    return true;
+  }
+  return el.getAttribute?.("aria-hidden") === "true";
+}
+
 function extractSessionLastUsed(rootFiber: unknown): {
   lastUsedModel?: string;
   lastUsedEffort?: EffortLevel;
@@ -188,7 +209,7 @@ function extractSessionLastUsed(rootFiber: unknown): {
   let lastUsedModel: string | undefined;
   let lastUsedEffort: EffortLevel | undefined;
 
-  while (queue.length > 0 && visited.size < 160) {
+  while (queue.length > 0 && visited.size < 240) {
     const node = queue.shift() as {
       child?: unknown;
       sibling?: unknown;
@@ -197,6 +218,11 @@ function extractSessionLastUsed(rootFiber: unknown): {
     } | undefined;
     if (!node || visited.has(node)) continue;
     visited.add(node);
+
+    if (isHiddenTimelineFiber(node)) {
+      if (node !== rootFiber && node.sibling) queue.push(node.sibling);
+      continue;
+    }
 
     const props = node.memoizedProps;
     if (props && typeof props === "object") {
@@ -213,7 +239,7 @@ function extractSessionLastUsed(rootFiber: unknown): {
     }
 
     if (node.child) queue.push(node.child);
-    if (node.sibling) queue.push(node.sibling);
+    if (node !== rootFiber && node.sibling) queue.push(node.sibling);
   }
 
   return lastUsedModel || lastUsedEffort ? { lastUsedModel, lastUsedEffort } : null;
@@ -236,8 +262,14 @@ function findTimelineFiber(): unknown {
     "[data-sentinel]",
   ];
   for (const sel of selectors) {
-    const el = document.querySelector(sel);
-    if (el) {
+    const candidates: Element[] = typeof document.querySelectorAll === "function"
+      ? Array.from(document.querySelectorAll(sel))
+      : (() => {
+          const single = document.querySelector(sel);
+          return single ? [single] : [];
+        })();
+    for (const el of candidates) {
+      if (isHiddenDomElement(el)) continue;
       const fiberKey = Object.keys(el).find(
         (k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"),
       );
@@ -373,10 +405,15 @@ export function getHostCliMenuProps(
         selectedChannels: props.selectedChannels,
       };
     }
+    if (result && props && typeof props.streaming === "boolean" && result.streaming === undefined) {
+      result.streaming = props.streaming;
+    }
     if (result && props && Object.prototype.hasOwnProperty.call(props, "active") &&
         (props.active === null || typeof props.active?.engine === "string")) {
       result.session = props.active;
-      result.streaming = props.streaming === true;
+      if (typeof props.streaming === "boolean") {
+        result.streaming = props.streaming;
+      }
       hasSession = true;
     }
 
@@ -560,7 +597,7 @@ function bfsSessionState(root: unknown): HostSessionState | null {
   if (!root || typeof root !== "object") return null;
   const queue: unknown[] = [root];
   const visited = new Set<unknown>();
-  while (queue.length > 0 && visited.size < 240) {
+  while (queue.length > 0 && visited.size < 400) {
     const node = queue.shift() as {
       child?: unknown;
       sibling?: unknown;
@@ -569,10 +606,14 @@ function bfsSessionState(root: unknown): HostSessionState | null {
     } | undefined;
     if (!node || visited.has(node)) continue;
     visited.add(node);
+    if (isHiddenTimelineFiber(node)) {
+      if (node !== root && node.sibling) queue.push(node.sibling);
+      continue;
+    }
     const found = scanFiberSessionState(node);
     if (found) return found;
     if (node.child) queue.push(node.child);
-    if (node.sibling) queue.push(node.sibling);
+    if (node !== root && node.sibling) queue.push(node.sibling);
   }
   return null;
 }
@@ -702,11 +743,10 @@ function detectSessionStreaming(
   live: HostSessionState | null | undefined,
   propStreaming: boolean | undefined,
 ): { streaming: boolean; source: string } {
-  const sessionId = session?.sessionId ?? null;
-  if (sessionId) {
+  if (session) {
     try {
       const state = store?.getState();
-      const key = sessionStoreKey(engine, sessionId, session?.workspacePath || "");
+      const key = sessionStoreKey(engine, session.sessionId ?? null, session.workspacePath || "");
       const record = state?.bySession?.[key] as { streaming?: unknown } | undefined;
       if (typeof record?.streaming === "boolean") {
         return { streaming: record.streaming, source: "store" };
@@ -714,10 +754,22 @@ function detectSessionStreaming(
       if (state?.streamingByKey?.[key] === true) return { streaming: true, source: "store-flag" };
     } catch { /* store 读失败：回落到渲染快照 */ }
   }
+  // 宿主 Zustand v5 不把 store 挂在 Fiber hook 上，store 常为 null；
+  // propStreaming 来自当前 ChatConversation -> FooterComposer 精确绑定的 props，
+  // 优先级高于 Fiber 搜索得到的 live；两者任一表明正在生成都按生成中保护幕布区。
+  if (propStreaming === true) {
+    return { streaming: true, source: "props" };
+  }
+  if (live && live.streaming === true) {
+    return { streaming: true, source: "live" };
+  }
+  if (typeof propStreaming === "boolean") {
+    return { streaming: propStreaming, source: "props" };
+  }
   if (live && typeof live.streaming === "boolean") {
     return { streaming: live.streaming, source: "live" };
   }
-  return { streaming: propStreaming === true, source: propStreaming === true ? "props" : "none" };
+  return { streaming: false, source: "none" };
 }
 
 /**
@@ -728,9 +780,11 @@ function detectSessionStreaming(
  * 所以生成期间内存和数据库都不动，等 streaming 翻回 false 再一起落地。
  */
 interface DeferredSessionSelection {
-  /** Fiber 里找不到 store 时为 undefined：靠 ctx.events 的 usage://done 触发落地。 */
+  /** Fiber 里找不到 store 时为 undefined：靠 usage://done 或可见组件 props 轮询落地。 */
   store?: HostChatStore;
   ctx?: PluginContext;
+  anchor?: HTMLElement | null;
+  actions?: HostStoreActions | null;
   engine: string;
   session: HostSession;
   /** undefined = 这次切换没动模型；"" 合法（恢复 CLI 默认）。 */
@@ -738,6 +792,8 @@ interface DeferredSessionSelection {
   effort?: string;
   queuedAt: number;
   unsubscribe?: () => void;
+  /** 正在异步落盘到宿主；避免落盘瞬间从待落地列表提前移除导致 UI 闪回旧档位 */
+  settling?: boolean;
 }
 
 const DEFERRED_SELECTION_POLL_MS = 250;
@@ -778,8 +834,8 @@ export function getDeferredSelectionFor(
   sessionId: string | null | undefined,
   workspacePath = "",
 ): { model?: string; effort?: string } | null {
-  if (!engine || !sessionId) return null;
-  const entry = deferredSelections.get(deferredSelectionKey(engine, sessionId, workspacePath));
+  if (!engine) return null;
+  const entry = deferredSelections.get(deferredSelectionKey(engine, sessionId ?? null, workspacePath));
   if (!entry) return null;
   if (entry.model === undefined && entry.effort === undefined) return null;
   return {
@@ -817,15 +873,61 @@ export function disposeDeferredSelections(): void {
  * 生成中切换模型/档位只记住选择，等这一轮的 streaming 翻回 false 再落到
  * 会话内存与数据库。同一个会话后选的值覆盖先选的（最后一次为准）。
  */
+/**
+ * 首轮新会话（sessionId=null）在流式生成中途拿到真实 sessionId 后，把暂存键原地迁移到新 sessionId，
+ * 避免按钮/弹窗重新打开时按真实 sessionId 查不到暂存选择而被重置回进行中会话的旧档位。
+ */
+function migrateDeferredSessionId(
+  oldKey: string,
+  entry: DeferredSessionSelection,
+  newSessionId: string,
+): string {
+  if (!newSessionId || entry.session.sessionId === newSessionId) return oldKey;
+  const ws = entry.session.workspacePath || "";
+  const newKey = deferredSelectionKey(entry.engine, newSessionId, ws);
+  entry.session = { ...entry.session, sessionId: newSessionId };
+  deferredSelections.delete(oldKey);
+  const existing = deferredSelections.get(newKey);
+  if (existing && existing !== entry && !existing.settling) {
+    // 已有针对新 sessionId 的更新选择：只补齐未覆盖的字段，保留最新值
+    if (existing.model === undefined && entry.model !== undefined) existing.model = entry.model;
+    if (existing.effort === undefined && entry.effort !== undefined) existing.effort = entry.effort;
+    try { entry.unsubscribe?.(); } catch { /* ignore */ }
+  } else {
+    deferredSelections.set(newKey, entry);
+  }
+  notifyDeferredSelections();
+  return newKey;
+}
+
 function deferSessionSelectionUntilIdle(
-  entry: Omit<DeferredSessionSelection, "queuedAt" | "unsubscribe">,
+  entry: Omit<DeferredSessionSelection, "queuedAt" | "unsubscribe" | "settling">,
 ): void {
-  const key = deferredSelectionKey(entry.engine, entry.session.sessionId, entry.session.workspacePath || "");
+  const ws = entry.session.workspacePath || "";
+  const key = deferredSelectionKey(entry.engine, entry.session.sessionId, ws);
+  let inheritedModel = entry.model;
+  let inheritedEffort = entry.effort;
+  if (entry.session.sessionId) {
+    // 若同一页签首轮刚从 sessionId=null 升格为真实 sessionId，合并并清理旧的 null 暂存键
+    const nullKey = deferredSelectionKey(entry.engine, null, ws);
+    const nullQueued = deferredSelections.get(nullKey);
+    if (
+      nullQueued &&
+      !nullQueued.settling &&
+      ((entry.anchor && nullQueued.anchor === entry.anchor) || (entry.store && nullQueued.store === entry.store))
+    ) {
+      if (inheritedModel === undefined && nullQueued.model !== undefined) inheritedModel = nullQueued.model;
+      if (inheritedEffort === undefined && nullQueued.effort !== undefined) inheritedEffort = nullQueued.effort;
+      takeDeferredSelection(nullKey);
+    }
+  }
   const queued = deferredSelections.get(key);
-  if (queued) {
-    if (entry.model !== undefined) queued.model = entry.model;
-    if (entry.effort !== undefined) queued.effort = entry.effort;
+  if (queued && !queued.settling) {
+    if (inheritedModel !== undefined) queued.model = inheritedModel;
+    if (inheritedEffort !== undefined) queued.effort = inheritedEffort;
     queued.ctx = entry.ctx ?? queued.ctx;
+    queued.anchor = entry.anchor ?? queued.anchor;
+    queued.actions = entry.actions ?? queued.actions;
     notifyDeferredSelections();
     return;
   }
@@ -837,7 +939,13 @@ function deferSessionSelectionUntilIdle(
       console.warn("[model-switcher] 订阅宿主 store 失败，改用轮询:", err);
     }
   }
-  deferredSelections.set(key, { ...entry, queuedAt: Date.now(), unsubscribe });
+  deferredSelections.set(key, {
+    ...entry,
+    model: inheritedModel,
+    effort: inheritedEffort,
+    queuedAt: Date.now(),
+    unsubscribe,
+  });
   if (deferredSelectionTimer === null) {
     deferredSelectionTimer = window.setInterval(flushDeferredSelections, DEFERRED_SELECTION_POLL_MS);
   }
@@ -845,9 +953,20 @@ function deferSessionSelectionUntilIdle(
 }
 
 function settleDeferredSelection(key: string, entry: DeferredSessionSelection): void {
-  takeDeferredSelection(key);
+  if (entry.settling) return;
+  entry.settling = true;
+  try {
+    entry.unsubscribe?.();
+  } catch { /* store 已经销毁时 unsubscribe 可能抛错 */ }
+  entry.unsubscribe = undefined;
   void applyDeferredSelection(entry)
-    .catch((err) => console.warn("[model-switcher] 延后应用本轮选择失败:", err));
+    .catch((err) => console.warn("[model-switcher] 延后应用本轮选择失败:", err))
+    .finally(() => {
+      if (deferredSelections.get(key) === entry) {
+        takeDeferredSelection(key);
+      }
+      if (deferredSelections.size === 0) stopDeferredSelectionTimer();
+    });
 }
 
 function flushDeferredSelections(): void {
@@ -858,38 +977,80 @@ function flushDeferredSelections(): void {
   const now = Date.now();
   for (const key of [...deferredSelections.keys()]) {
     const entry = deferredSelections.get(key);
-    if (!entry) continue;
+    if (!entry || entry.settling) continue;
+    let activeKey = key;
     if (!entry.store) {
-      // 没有 store 可读：等 usage://done（flushDeferredSelectionsFor）触发
-      if (now - entry.queuedAt > DEFERRED_SELECTION_TTL_MS) takeDeferredSelection(key);
+      // 没有 store 可读（Zustand v5 常态）：除 usage://done 外，也通过当前可见页签的
+      // props/timeline 轮询检测本轮结束（覆盖手动停止/报错等不发 usage://done 的场景）。
+      const host = getHostCliMenuProps(entry.anchor, { includeLastUsed: false });
+      const live = findHostSessionState(entry.anchor);
+      const currentSession = host?.session !== undefined ? host.session : getHostSession();
+      const sameWorkspace = (currentSession?.workspacePath || "") === (entry.session.workspacePath || "");
+      const matchesSession = Boolean(
+        currentSession &&
+        currentSession.engine === entry.engine &&
+        sameWorkspace &&
+        (entry.session.sessionId
+          ? currentSession.sessionId === entry.session.sessionId
+          : true),
+      );
+      if (matchesSession && !entry.session.sessionId && currentSession?.sessionId) {
+        activeKey = migrateDeferredSessionId(activeKey, entry, currentSession.sessionId);
+      }
+      const stillStreaming = host?.streaming === true || live?.streaming === true;
+      const confirmedIdle = matchesSession && !stillStreaming && (
+        host?.streaming === false || (host?.streaming === undefined && live?.streaming === false)
+      );
+      if (confirmedIdle) {
+        settleDeferredSelection(activeKey, entry);
+        continue;
+      }
+      if (now - entry.queuedAt > DEFERRED_SELECTION_TTL_MS) takeDeferredSelection(activeKey);
       continue;
     }
     let streaming: boolean | null = null;
     let gone = false;
     try {
       const state = entry.store.getState();
-      const record = state.bySession?.[sessionStoreKey(entry.engine, entry.session.sessionId, entry.session.workspacePath || "")] as { streaming?: unknown } | undefined;
+      const ws = entry.session.workspacePath || "";
+      let targetKey = sessionStoreKey(entry.engine, entry.session.sessionId, ws);
+      let record = state.bySession?.[targetKey] as { streaming?: unknown } | undefined;
+      if (!record && !entry.session.sessionId) {
+        // 首轮新会话刚落盘拿到真实 sessionId，从 active/openTabs 找到迁移后的会话键
+        const migrated =
+          (state.active && state.active.engine === entry.engine && state.active.sessionId && (state.active.workspacePath || "") === ws
+            ? state.active
+            : null) ??
+          state.openTabs?.find(
+            (t) => t.engine === entry.engine && t.sessionId && (t.workspacePath || "") === ws,
+          ) ?? null;
+        if (migrated?.sessionId) {
+          activeKey = migrateDeferredSessionId(activeKey, entry, migrated.sessionId);
+          targetKey = sessionStoreKey(entry.engine, migrated.sessionId, ws);
+          record = state.bySession?.[targetKey] as { streaming?: unknown } | undefined;
+        }
+      }
       if (!record) {
         gone = true;
       } else if (typeof record.streaming === "boolean") {
         streaming = record.streaming;
-      } else if (state.streamingByKey?.[sessionStoreKey(entry.engine, entry.session.sessionId, entry.session.workspacePath || "")] === true) {
+      } else if (state.streamingByKey?.[targetKey] === true) {
         streaming = true;
       }
     } catch { /* 读失败按"还没结束"处理，下个 tick 再试 */ }
     if (gone) {
       // 会话已关闭：没有在跑的一轮了，把选择写回数据库，下次打开时恢复
-      takeDeferredSelection(key);
+      takeDeferredSelection(activeKey);
       void persistSelectionToDatabase(entry)
         .catch((err) => console.warn("[model-switcher] 会话已关闭，写入选择失败:", err));
       continue;
     }
     if (streaming !== false) {
       // 还在生成，或状态暂时读不出来：等下一次通知/轮询
-      if (now - entry.queuedAt > DEFERRED_SELECTION_TTL_MS) takeDeferredSelection(key);
+      if (now - entry.queuedAt > DEFERRED_SELECTION_TTL_MS) takeDeferredSelection(activeKey);
       continue;
     }
-    settleDeferredSelection(key, entry);
+    settleDeferredSelection(activeKey, entry);
   }
   if (deferredSelections.size === 0) stopDeferredSelectionTimer();
 }
@@ -915,18 +1076,39 @@ export function flushDeferredSelectionsFor(payload: unknown): void {
   const engine = typeof rawEngine === "string" && rawEngine ? rawEngine : null;
   if (!sessionId) return;
   window.setTimeout(() => {
+    const pendingNewForEngine = [...deferredSelections.values()].filter(
+      (item) => item.session.sessionId === null && (!engine || item.engine === engine),
+    );
+    const activeHostSession = getHostSession();
     for (const key of [...deferredSelections.keys()]) {
       const entry = deferredSelections.get(key);
-      if (!entry) continue;
-      if (entry.session.sessionId !== sessionId) continue;
+      if (!entry || entry.settling) continue;
       if (engine && entry.engine !== engine) continue;
+      let resolvedSessionId = entry.session.sessionId;
+      if (resolvedSessionId === null) {
+        const matchesActiveWs = Boolean(
+          activeHostSession &&
+          activeHostSession.engine === entry.engine &&
+          (activeHostSession.workspacePath || "") === (entry.session.workspacePath || "") &&
+          (activeHostSession.sessionId === sessionId || activeHostSession.sessionId === null),
+        );
+        if (!matchesActiveWs && pendingNewForEngine.length > 1) continue;
+        resolvedSessionId = sessionId;
+      } else if (resolvedSessionId !== sessionId) {
+        continue;
+      }
       if (entry.store) {
         // store 可读时仍以它为准：重试/下一轮可能已经开始
         let streaming: unknown;
         try {
-          streaming = entry.store.getState().bySession?.[sessionStoreKey(entry.engine, entry.session.sessionId, entry.session.workspacePath || "")]?.streaming;
+          const state = entry.store.getState();
+          const targetKey = sessionStoreKey(entry.engine, resolvedSessionId, entry.session.workspacePath || "");
+          streaming = state.bySession?.[targetKey]?.streaming ?? state.streamingByKey?.[targetKey];
         } catch { /* 读失败按已结束处理 */ }
         if (streaming === true) continue;
+      }
+      if (entry.session.sessionId === null && resolvedSessionId) {
+        entry.session = { ...entry.session, sessionId: resolvedSessionId };
       }
       settleDeferredSelection(key, entry);
     }
@@ -934,17 +1116,68 @@ export function flushDeferredSelectionsFor(payload: unknown): void {
   }, 0);
 }
 
-/** 本轮已落定：持久化选择，并把 activeModel 对齐成下一轮要跑的值（盖戳已结束）。 */
+function isSameHostSession(a: HostSession | null | undefined, b: HostSession): boolean {
+  if (!a) return false;
+  return a.engine === b.engine &&
+    (a.sessionId ?? null) === (b.sessionId ?? null) &&
+    (a.workspacePath || "") === (b.workspacePath || "");
+}
+
+/** 本轮已落定：持久化选择，并把 activeModel/activeEffort 对齐成下一轮要跑的值（盖戳已结束）。 */
 async function applyDeferredSelection(entry: DeferredSessionSelection): Promise<void> {
   const sessionId = entry.session.sessionId;
-  if (!sessionId) return;
-  if (entry.model !== undefined) {
-    if (await rememberSessionModel(entry.engine, sessionId, entry.model)) {
-      writeSessionActiveModel(entry, entry.model);
+  const host = entry.anchor ? getHostCliMenuProps(entry.anchor, { includeLastUsed: false }) : null;
+  const currentSession = entry.store?.getState().active ?? host?.session ?? getHostSession();
+  const stillOnSameSession = isSameHostSession(currentSession, entry.session);
+
+  if (sessionId) {
+    if (entry.model !== undefined) {
+      if (await rememberSessionModel(entry.engine, sessionId, entry.model)) {
+        writeSessionActiveModel(entry, entry.model);
+      }
     }
-  }
-  if (entry.effort) {
-    await patchSessionEffort(entry.ctx, entry.store ?? null, entry.engine, entry.effort, entry.session, null);
+    if (entry.effort) {
+      const patched = await patchSessionEffort(entry.ctx, entry.store ?? null, entry.engine, entry.effort, entry.session, null);
+      if (!patched && stillOnSameSession && entry.actions?.setEffort) {
+        try {
+          await Promise.resolve(entry.actions.setEffort(entry.engine, entry.effort));
+        } catch (err) {
+          console.warn("[model-switcher] 延后调用 actions.setEffort 失败:", err);
+        }
+      }
+      if (entry.store) {
+        try {
+          const state = entry.store.getState();
+          entry.store.setState({ efforts: { ...state.efforts, [entry.engine]: entry.effort } });
+        } catch { /* ignore */ }
+      }
+    }
+  } else {
+    // 首轮尚未分配 sessionId 就中止/失败：同步回待建新会话
+    if (entry.model !== undefined) {
+      let calledSetModel = false;
+      const storeSetModel = entry.store?.getState().setModel;
+      if (typeof storeSetModel === "function") {
+        await Promise.resolve(storeSetModel(entry.engine, entry.model)).catch(() => {});
+        calledSetModel = true;
+      } else if (stillOnSameSession && entry.actions?.setModel) {
+        await Promise.resolve(entry.actions.setModel(entry.engine, entry.model)).catch(() => {});
+        calledSetModel = true;
+      }
+      await patchHostSessionModel(entry.store ?? null, entry.engine, entry.model, entry.session, null, false, calledSetModel);
+    }
+    if (entry.effort) {
+      let calledSetEffort = false;
+      const storeSetEffort = entry.store?.getState().setEffort;
+      if (typeof storeSetEffort === "function") {
+        await Promise.resolve(storeSetEffort(entry.engine, entry.effort)).catch(() => {});
+        calledSetEffort = true;
+      } else if (stillOnSameSession && entry.actions?.setEffort) {
+        await Promise.resolve(entry.actions.setEffort(entry.engine, entry.effort)).catch(() => {});
+        calledSetEffort = true;
+      }
+      await patchSessionEffort(entry.ctx, entry.store ?? null, entry.engine, entry.effort, entry.session, null, calledSetEffort);
+    }
   }
   // 宿主状态已写入：让输入框按钮与弹窗立刻重读会话档位/模型（不用等 1s 轮询）
   try {
@@ -1027,20 +1260,26 @@ async function patchSessionEffort(
   console.warn(`[model-switcher] ===== patchSessionEffort 开始 =====`);
   console.warn(`[model-switcher] 入参: engine=${engine}, effort=${effort}, sessionId=${session?.sessionId}, ctx.sessions=${ctx?.sessions ? "✓" : "✗"}`);
 
+  let officialPatched = false;
   if (ctx?.sessions?.setEffort && session?.sessionId) {
     try {
       const ws = session.workspacePath || "";
       console.warn(`[model-switcher] 调用 ctx.sessions.setEffort(${engine}, ${session.sessionId}, ${ws}, ${effort})`);
+      const setEffortApi = ctx.sessions.setEffort as unknown as {
+        (engine: string, sessionId: string, workspacePath: string, effort: string): Promise<void>;
+        (payload: { engine: string; sessionId: string; workspacePath: string; effort: string }): Promise<void>;
+      };
       try {
-        await (ctx.sessions.setEffort as any)(engine, session.sessionId, ws, effort);
-      } catch (e1) {
-        await (ctx.sessions.setEffort as any)({
+        await setEffortApi(engine, session.sessionId, ws, effort);
+      } catch {
+        await setEffortApi({
           engine,
           sessionId: session.sessionId,
           workspacePath: ws,
           effort,
         });
       }
+      officialPatched = true;
       const msg = `ctx.sessions.setEffort(${engine}, ${session.sessionId}, ${effort})`;
       console.warn(`[model-switcher] ✓ ${msg} 成功`);
     } catch (err) {
@@ -1048,8 +1287,9 @@ async function patchSessionEffort(
     }
   }
   const result = await patchHostSessionEffort(store, engine, effort, session, live, skipStoreAction);
-  console.warn(`[model-switcher] ===== patchSessionEffort 完成 (结果=${result}) =====`);
-  return result;
+  const ok = officialPatched || result;
+  console.warn(`[model-switcher] ===== patchSessionEffort 完成 (结果=${ok}) =====`);
+  return ok;
 }
 
 /**
@@ -1414,7 +1654,7 @@ export async function applyModelSelectionToHost(params: {
   const actions = findHostStoreActions(params.anchor);
   const storeActive = store?.getState().active;
   const active = storeActive !== undefined ? storeActive : (callbacks?.session !== undefined ? callbacks.session : getHostSession());
-  const liveSession = active?.sessionId ? findHostSessionState(params.anchor) : null;
+  const liveSession = active ? findHostSessionState(params.anchor) : null;
   const { streaming: sessionStreaming, source: streamingSource } = detectSessionStreaming(
     store, engine, active, liveSession, callbacks?.streaming,
   );
@@ -1464,46 +1704,62 @@ export async function applyModelSelectionToHost(params: {
     else syncLocalStorage(engine, finalModel, effectiveActive?.effort || "");
     // 模型切换：仅当调用方显式传入 model 时才更新模型（undefined 代表只改档位，不动当前模型）
     if (finalModel !== undefined) {
-      const storeSetModel = store?.getState().setModel;
-      let calledStoreSetModel = false;
-      if (typeof storeSetModel === "function") {
-        try {
-          await Promise.resolve(storeSetModel(engine, finalModel));
-          calledStoreSetModel = true;
-        } catch (e) {
-          console.warn("[model-switcher] store.setModel 失败:", e);
-        }
-      } else if (actions?.setModel) {
-        await Promise.resolve(actions.setModel(engine, finalModel));
-        calledStoreSetModel = true;
-      } else if (callbacks?.onModelChange) {
-        callbacks.onModelChange(engine, finalModel);
-      }
-      await patchHostSessionModel(store, engine, finalModel, effectiveActive, liveSession, sessionStreaming, calledStoreSetModel);
-      // 生成中的选择统一压到本轮结束：这一轮跑的是旧值，宿主 done 盖戳与
-      // refreshSessions 都读会话内存/session_models/session_efforts，
-      // 提前写内存或数据库都会把显示和这一轮的历史元信息改错。
-      if (sessionStreaming && effectiveActive?.sessionId) {
+      if (sessionStreaming && effectiveActive && !effectiveActive.sessionId) {
+        // 首轮尚未落盘的生成中会话：不立即写 tab.model/models[engine]，避免改写首轮盖戳
         deferSessionSelectionUntilIdle({
           store: store ?? undefined,
           ctx: params.ctx,
+          anchor: params.anchor,
+          actions,
           engine,
           session: effectiveActive,
           model: finalModel,
         });
+      } else {
+        const storeSetModel = store?.getState().setModel;
+        let calledStoreSetModel = false;
+        if (typeof storeSetModel === "function") {
+          try {
+            await Promise.resolve(storeSetModel(engine, finalModel));
+            calledStoreSetModel = true;
+          } catch (e) {
+            console.warn("[model-switcher] store.setModel 失败:", e);
+          }
+        } else if (actions?.setModel) {
+          await Promise.resolve(actions.setModel(engine, finalModel));
+          calledStoreSetModel = true;
+        } else if (callbacks?.onModelChange) {
+          callbacks.onModelChange(engine, finalModel);
+        }
+        await patchHostSessionModel(store, engine, finalModel, effectiveActive, liveSession, sessionStreaming, calledStoreSetModel);
+        // 生成中的选择统一压到本轮结束：这一轮跑的是旧值，宿主 done 盖戳与
+        // refreshSessions 都读会话内存/session_models/session_efforts，
+        // 提前写内存或数据库都会把显示和这一轮的历史元信息改错。
+        if (sessionStreaming && effectiveActive?.sessionId) {
+          deferSessionSelectionUntilIdle({
+            store: store ?? undefined,
+            ctx: params.ctx,
+            anchor: params.anchor,
+            actions,
+            engine,
+            session: effectiveActive,
+            model: finalModel,
+          });
+        }
       }
     }
     // 档位处理：新会话与已有会话全链路对齐与持久化
     if (effectiveHostEffort) {
       console.warn(`[model-switcher] 同步生效推理强度: ${engine} -> ${effectiveHostEffort}${effort !== effectiveHostEffort ? ` (原始请求: ${effort})` : ""}`);
-      if (sessionStreaming && effectiveActive?.sessionId) {
-        // 本轮正在生成：只记住选择，等这一轮结束后再落到 activeEffort。
-        // 生成中改写会让宿主 done 时给这一轮消息盖戳的档位变成新值
-        // （engine-events.ts stampedEffort 读 activeEffort），历史元信息就显示错了。
-        // 落地点：store 通知 / 轮询，或 ctx.events 的 usage://done（拿不到 store 时）。
+      if (sessionStreaming && effectiveActive) {
+        // 本轮正在生成（含首轮尚未分配 sessionId 的会话）：只记住选择，等本轮结束后再落到 activeEffort。
+        // 生成中改写会立刻改掉幕布区 <AgentThinking effort={...} />，也会让宿主 done 盖戳
+        // （engine-events.ts stampedEffort 读 activeEffort）把历史元信息写错。
         deferSessionSelectionUntilIdle({
           store: store ?? undefined,
           ctx: params.ctx,
+          anchor: params.anchor,
+          actions,
           engine,
           session: effectiveActive,
           effort: effectiveHostEffort,
@@ -1550,8 +1806,8 @@ export async function applyModelSelectionToHost(params: {
   console.warn(`[model-switcher] 已写入 AppSettings: defaultEfforts[${engine}]=${effectiveHostEffort ?? ""}`);
 
   // 4. 已有会话切换档位后，同步更新宿主 store 的内存状态 efforts[engine]
-  //    确保后续新会话能读取到正确的默认档位
-  if (effectiveHostEffort && active?.sessionId && store) {
+  //    生成中跳过，留到 applyDeferredSelection 落地时一并更新，避免影响本轮盖戳
+  if (!sessionStreaming && effectiveHostEffort && active?.sessionId && store) {
     try {
       const state = store.getState();
       const oldEffort = state.efforts?.[engine];

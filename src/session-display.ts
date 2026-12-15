@@ -2,6 +2,7 @@ import { useEffect, useState } from "./react-context";
 import { getHostSession, isConcreteModel } from "./selection-policy";
 import {
   findBuiltinTriggerButton,
+  getDeferredSelectionFor,
   getHostCliMenuProps,
   findHostChatStoreForTrigger,
   getTimelineLastUsed,
@@ -377,10 +378,23 @@ export function withSessionDisplay(state: PluginState, display: SessionDisplay |
     }
   }
 
+  // 生成中延后落地的选择（尚未写入宿主，避免改写进行中回合的幕布显示）：
+  // 统一叠加到按钮与再次打开的弹窗视图上，防止被进行中会话的旧档位/旧模型重置。
+  const pending = getDeferredSelectionFor(
+    display.selectedCli,
+    sessionId,
+    _workspacePath,
+  );
+  const pendingEffort = pending?.effort ? normalizeEffort(pending.effort) : undefined;
+  const pendingModel = pending?.model !== undefined
+    ? pending.model.replace(/\[1m\]$/i, "").trim()
+    : undefined;
+
   return {
     ...state,
     ...selection,
-    effort: displayEffort || state.effort || "high",
+    ...(pendingModel !== undefined ? { selectedModel: pendingModel } : {}),
+    effort: pendingEffort || displayEffort || state.effort || "high",
     selectedProviderId: finalProviderId,
     activeChannelType,
     activePluginChannelId,

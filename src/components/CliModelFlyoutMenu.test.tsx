@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   getSystemProviderChannels: vi.fn(),
   fetchModelsFromProvider: vi.fn(),
   onSave: vi.fn(),
+  getDeferredSelectionFor: vi.fn<(...args: unknown[]) => { model?: string; effort?: string } | null>(() => null),
 }));
 
 vi.mock("../sync-host", () => ({
@@ -33,6 +34,8 @@ vi.mock("../sync-host", () => ({
   findHostChatStoreForTrigger: vi.fn(() => null),
   getHostCliMenuProps: vi.fn(() => null),
   getTimelineLastUsed: vi.fn(() => null),
+  getDeferredSelectionFor: mocks.getDeferredSelectionFor,
+  subscribeDeferredSelections: vi.fn(() => () => {}),
   normalizeEffort: (v: unknown) => (typeof v === "string" ? v : undefined),
   repairLegacyHostModel: vi.fn(),
 }));
@@ -377,5 +380,36 @@ describe("CliModelFlyoutMenu 单次点击选模型回归", () => {
     await act(async () => {
       root.unmount();
     });
+  });
+
+  it("生成中切换推理档位并关闭后再次打开弹窗，保持新档位而不重置回进行中会话的旧档位", async () => {
+    mocks.getDeferredSelectionFor.mockReturnValue({ effort: "low" });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      // 模拟再次打开弹窗：即便 sessionDisplay 仍是进行中会话的旧档位（high），
+      // 存在待落地档位（low）时，滑块必须选中 low（索引 0）而非被重置回 high
+      await act(async () => {
+        root.render(
+          realReact.createElement(CliModelFlyoutMenu, {
+            ctx,
+            state: { ...makeInitialState(), effort: "high" },
+            triggerRef: { current: null },
+            onSave: mocks.onSave,
+            onClose: vi.fn(),
+          }),
+        );
+      });
+      await flushMicrotasks();
+
+      const slider = container.querySelector<HTMLInputElement>('input[type="range"]');
+      expect(slider?.value).toBe("0");
+    } finally {
+      mocks.getDeferredSelectionFor.mockReturnValue(null);
+      await act(async () => {
+        root.unmount();
+      });
+    }
   });
 });

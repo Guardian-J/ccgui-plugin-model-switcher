@@ -8,7 +8,7 @@ import { ProjectEngineIcon, inferModelEngine } from "./icons";
 import { CLI_DISPLAY_NAMES, pluginProviderId, prefetchSystemSnapshot, repairUnsupportedIndependentChannels, updatePiFamilyModelEffort } from "./system-bridge";
 import { DEFAULT_STATE } from "./constants";
 import { resolveSessionRecovery, useSessionDisplay, withSessionDisplay } from "./session-display";
-import { findBuiltinTriggerButton, applyChannelSelectionToHost, applyModelSelectionToHost, disposeDeferredSelections, flushDeferredSelectionsFor, getDeferredSelectionFor, isHostSelectionSwitching, normalizeEffort, repairLegacyContextSelections, subscribeDeferredSelections } from "./sync-host";
+import { findBuiltinTriggerButton, applyChannelSelectionToHost, applyModelSelectionToHost, disposeDeferredSelections, flushDeferredSelectionsFor, isHostSelectionSwitching, repairLegacyContextSelections, subscribeDeferredSelections } from "./sync-host";
 import { compactPluginModelLabel, installCompactModelLabels } from "./model-display";
 import { hydrateModelEfforts, migrateLegacyModelEfforts, readCachedModelEffortsSync } from "./model-metadata";
 import { disposeHostTransport } from "./host-transport";
@@ -109,21 +109,12 @@ export default function activate(ctx: PluginContext): Disposer {
     const [sendBlockedNotice, setSendBlockedNotice] = useState(false);
     const blockedNoticeTimerRef = useRef<number | null>(null);
     const sessionDisplay = useSessionDisplay(containerRef);
-    const state = withSessionDisplay(savedState, sessionDisplay);
     // 生成中刚切的档位/模型：宿主要等本轮结束才接受（否则会改写这一轮的
-    // 历史元信息），但输入框按钮要立刻显示新选择。
+    // 历史元信息），但输入框按钮与再次打开的弹窗要立刻显示新选择（已由 withSessionDisplay 统一叠加）。
     const [, setPendingRevision] = useState(0);
     useEffect(() => subscribeDeferredSelections(() => setPendingRevision((n) => n + 1)), []);
-    const pending = getDeferredSelectionFor(
-      sessionDisplay?.selectedCli,
-      sessionDisplay?.sessionId,
-      sessionDisplay?.workspacePath,
-    );
-    const view: PluginState = {
-      ...state,
-      ...(pending?.model !== undefined ? { selectedModel: pending.model } : {}),
-      ...(pending?.effort ? { effort: normalizeEffort(pending.effort) ?? state.effort } : {}),
-    };
+    const state = withSessionDisplay(savedState, sessionDisplay);
+    const view = state;
     const modelRequiredBlocked = isModelRequiredBlocked(
       sessionDisplay,
       view.selectedModel,

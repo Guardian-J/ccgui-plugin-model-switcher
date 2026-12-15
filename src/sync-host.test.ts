@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { applyModelSelectionToHost, disposeDeferredSelections, findHostChatStoreFromFiber, findHostStoreActionsFromFiber, flushDeferredSelectionsFor, getDeferredSelectionFor, normalizeEffort, patchHostSessionEffort, patchHostSessionModel, subscribeDeferredSelections, type HostChatStore } from "./sync-host";
+import { applyModelSelectionToHost, disposeDeferredSelections, findHostChatStoreFromFiber, findHostStoreActionsFromFiber, flushDeferredSelectionsFor, getDeferredSelectionFor, getTimelineLastUsed, normalizeEffort, patchHostSessionEffort, patchHostSessionModel, subscribeDeferredSelections, type HostChatStore } from "./sync-host";
+import type { PluginContext } from "./ccgui-plugin";
 import { invokeHost } from "./host-transport";
 
 vi.mock("./host-transport", async (importOriginal) => {
@@ -823,6 +824,338 @@ describe("本轮生成中的切换不改写当前回合的模型/档位", () => 
       expect(read().bySession?.["omp/s1"]?.activeModel).toBe("plugin_c1/kimi-k3.1-pro");
       expect(vi.mocked(invokeHost)).not.toHaveBeenCalledWith("remember_session_model", expect.anything());
     } finally {
+      disposeDeferredSelections();
+      vi.useRealTimers();
+    }
+  });
+
+  it("多标签页 Keep-Alive 且无 zustand store 时，隐藏旧页签 streaming=false 绝不覆盖当前生成中页签，避免改掉幕布区档位", async () => {
+    vi.useFakeTimers();
+    vi.mocked(invokeHost).mockClear();
+    const ACTIVE_KEY = "ccgui-next.activeSession:v1";
+    const previous = localStorage.getItem(ACTIVE_KEY);
+    const setEffortAction = vi.fn();
+    const setEffortApi = vi.fn(async () => {});
+    const ctx = { sessions: { setEffort: setEffortApi } } as unknown as PluginContext;
+    const toolbar = document.createElement("div");
+    toolbar.className = "select-none";
+    const builtinBtn = document.createElement("button");
+    const pluginBtn = document.createElement("button");
+    pluginBtn.setAttribute("data-ccgui-plugin-btn", "true");
+    toolbar.append(builtinBtn, pluginBtn);
+    document.body.appendChild(toolbar);
+
+    try {
+      const currentSession = { engine: "omp", sessionId: "s-live", workspacePath: "/ws" };
+      localStorage.setItem(ACTIVE_KEY, JSON.stringify(currentSession));
+
+      // 模拟宿主真实 Fiber 结构（Zustand v5 无 store 对象）：
+      // SessionTimeline 保活两个 KeptSessionTimeline：
+      //   [0] 隐藏旧页签 visible=false, streaming=false（排在 DOM/Fiber 最前）
+      //   [1] 当前可见页签 visible=true, streaming=true
+      // FooterComposer 带权威 active + streaming=true，ChatConversation 带 actions 但无 store
+      const hiddenTimeline = {
+        memoizedProps: {
+          visible: false,
+          session: { messages: [], streaming: false, activeEffort: "low" },
+        },
+        child: {
+          memoizedProps: {
+            "aria-hidden": true,
+            session: { messages: [], streaming: false, activeEffort: "low" },
+          },
+        },
+        sibling: null as unknown,
+      };
+      const visibleTimeline = {
+        memoizedProps: {
+          visible: true,
+          session: { messages: [], streaming: true, activeEffort: "medium" },
+        },
+      };
+      hiddenTimeline.sibling = visibleTimeline;
+      const conversationBody = { child: hiddenTimeline, sibling: null as unknown };
+      const footerComposer = {
+        memoizedProps: { active: currentSession, streaming: true },
+        return: null as unknown,
+      };
+      const chatConversation = {
+        memoizedProps: { active: currentSession },
+        memoizedState: {
+          memoizedState: {
+            setEffort: setEffortAction,
+            setModel: vi.fn(),
+            pinModels: vi.fn(),
+          },
+          next: null,
+        },
+        child: conversationBody,
+        return: null,
+      };
+      footerComposer.return = chatConversation;
+      const cliMenuFiber = {
+        memoizedProps: {
+          value: "omp",
+          onModelChange: vi.fn(),
+          onEffortChange: vi.fn(),
+          models: { omp: "gemini-4-neon" },
+          efforts: { omp: "medium" },
+        },
+        return: footerComposer,
+      };
+      (builtinBtn as unknown as Record<string, unknown>).__reactFiber$test = cliMenuFiber;
+      (pluginBtn as unknown as Record<string, unknown>).__reactFiber$test = { return: footerComposer };
+
+      await applyModelSelectionToHost({
+        engine: "omp",
+        effort: "high",
+        ctx,
+        anchor: pluginBtn,
+      });
+
+      // 生成中切档位：绝不调用宿主 setEffort / ctx.sessions.setEffort / remember_session_effort（幕布区保持 medium）
+      expect(setEffortAction).not.toHaveBeenCalled();
+      expect(setEffortApi).not.toHaveBeenCalled();
+      expect(invokeHost).not.toHaveBeenCalledWith("remember_session_effort", expect.anything());
+      expect(getDeferredSelectionFor("omp", "s-live", "/ws")).toEqual({ effort: "high" });
+
+      // 回合结束（usage://done）：落盘并同步到宿主
+      footerComposer.memoizedProps.streaming = false;
+      visibleTimeline.memoizedProps.session.streaming = false;
+      flushDeferredSelectionsFor({ runId: "r-live", sessionId: "s-live", engine: "omp", kind: "done", data: {} });
+      await vi.advanceTimersByTimeAsync(1);
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+
+      expect(setEffortApi).toHaveBeenCalledWith("omp", "s-live", "/ws", "high");
+      expect(invokeHost).toHaveBeenCalledWith("remember_session_effort", {
+        engine: "omp",
+        sessionId: "s-live",
+        effort: "high",
+      });
+      expect(getDeferredSelectionFor("omp", "s-live", "/ws")).toBeNull();
+    } finally {
+      toolbar.remove();
+      if (previous === null) localStorage.removeItem(ACTIVE_KEY);
+      else localStorage.setItem(ACTIVE_KEY, previous);
+      disposeDeferredSelections();
+      vi.useRealTimers();
+    }
+  });
+
+  it("无 zustand store 且用户点停止（无 usage://done）时，轮询检测到 streaming 翻 false 自动落地档位", async () => {
+    vi.useFakeTimers();
+    vi.mocked(invokeHost).mockClear();
+    const ACTIVE_KEY = "ccgui-next.activeSession:v1";
+    const previous = localStorage.getItem(ACTIVE_KEY);
+    const setEffortApi = vi.fn(async () => {});
+    const ctx = { sessions: { setEffort: setEffortApi } } as unknown as PluginContext;
+    const toolbar = document.createElement("div");
+    toolbar.className = "select-none";
+    const builtinBtn = document.createElement("button");
+    const pluginBtn = document.createElement("button");
+    pluginBtn.setAttribute("data-ccgui-plugin-btn", "true");
+    toolbar.append(builtinBtn, pluginBtn);
+    document.body.appendChild(toolbar);
+
+    try {
+      const currentSession = { engine: "omp", sessionId: "s-stop", workspacePath: "/ws" };
+      localStorage.setItem(ACTIVE_KEY, JSON.stringify(currentSession));
+      const footerComposer = {
+        memoizedProps: { active: currentSession, streaming: true },
+        return: null,
+      };
+      const cliMenuFiber = {
+        memoizedProps: {
+          value: "omp",
+          onModelChange: vi.fn(),
+          onEffortChange: vi.fn(),
+          models: {},
+          efforts: {},
+        },
+        return: footerComposer,
+      };
+      (builtinBtn as unknown as Record<string, unknown>).__reactFiber$test = cliMenuFiber;
+      (pluginBtn as unknown as Record<string, unknown>).__reactFiber$test = { return: footerComposer };
+
+      await applyModelSelectionToHost({
+        engine: "omp",
+        effort: "low",
+        ctx,
+        anchor: pluginBtn,
+      });
+      expect(setEffortApi).not.toHaveBeenCalled();
+
+      // 手动停止：没有 usage://done，但 FooterComposer.streaming 翻回 false
+      footerComposer.memoizedProps.streaming = false;
+      await vi.advanceTimersByTimeAsync(300);
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+
+      expect(setEffortApi).toHaveBeenCalledWith("omp", "s-stop", "/ws", "low");
+      expect(getDeferredSelectionFor("omp", "s-stop", "/ws")).toBeNull();
+    } finally {
+      toolbar.remove();
+      if (previous === null) localStorage.removeItem(ACTIVE_KEY);
+      else localStorage.setItem(ACTIVE_KEY, previous);
+      disposeDeferredSelections();
+      vi.useRealTimers();
+    }
+  });
+
+  it("首轮新会话（sessionId=null）正在生成时切档位不改写幕布，收到真实 sessionId 的 usage://done 后落地", async () => {
+    vi.useFakeTimers();
+    vi.mocked(invokeHost).mockClear();
+    const ACTIVE_KEY = "ccgui-next.activeSession:v1";
+    const previous = localStorage.getItem(ACTIVE_KEY);
+    const setEffortSpy = vi.fn();
+    try {
+      const { store, read } = makeStore({
+        active: { engine: "omp", sessionId: null, workspacePath: "/ws" },
+        openTabs: [{ engine: "omp", sessionId: null, workspacePath: "/ws" }],
+        models: { omp: "gemini-4-neon" },
+        efforts: { omp: "medium" },
+        bySession: {
+          "new:omp:/ws": {
+            activeModel: "gemini-4-neon",
+            activeEffort: "medium",
+            messages: [],
+            streaming: true,
+          },
+        },
+        setModel: () => {},
+        setEffort: setEffortSpy,
+      });
+      localStorage.setItem(ACTIVE_KEY, JSON.stringify({ engine: "omp", sessionId: null, workspacePath: "/ws" }));
+      const container = document.createElement("div");
+      attachStoreFiber(container, store);
+
+      await applyModelSelectionToHost({
+        engine: "omp",
+        effort: "xhigh",
+        anchor: container,
+      });
+
+      // 首轮进行中：bySession["new:omp:/ws"].activeEffort 与 store.efforts 均不被提前改写
+      expect(read().bySession["new:omp:/ws"].activeEffort).toBe("medium");
+      expect(read().efforts.omp).toBe("medium");
+      expect(setEffortSpy).not.toHaveBeenCalled();
+      expect(getDeferredSelectionFor("omp", null, "/ws")).toEqual({ effort: "xhigh" });
+
+      // 首轮完成，宿主已分配真实 sessionId 并翻回 streaming=false
+      store.setState({
+        active: { engine: "omp", sessionId: "s-first", workspacePath: "/ws" },
+        openTabs: [{ engine: "omp", sessionId: "s-first", workspacePath: "/ws" }],
+        bySession: {
+          "omp/s-first": {
+            activeModel: "gemini-4-neon",
+            activeEffort: "medium",
+            messages: [],
+            streaming: false,
+          },
+        },
+      });
+      localStorage.setItem(ACTIVE_KEY, JSON.stringify({ engine: "omp", sessionId: "s-first", workspacePath: "/ws" }));
+      flushDeferredSelectionsFor({ runId: "r-first", sessionId: "s-first", engine: "omp", kind: "done", data: {} });
+      await vi.advanceTimersByTimeAsync(1);
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+
+      expect(read().bySession["omp/s-first"].activeEffort).toBe("xhigh");
+      expect(read().efforts.omp).toBe("xhigh");
+      expect(invokeHost).toHaveBeenCalledWith("remember_session_effort", {
+        engine: "omp",
+        sessionId: "s-first",
+        effort: "xhigh",
+      });
+      expect(getDeferredSelectionFor("omp", null, "/ws")).toBeNull();
+    } finally {
+      if (previous === null) localStorage.removeItem(ACTIVE_KEY);
+      else localStorage.setItem(ACTIVE_KEY, previous);
+      disposeDeferredSelections();
+      vi.useRealTimers();
+    }
+  });
+
+  it("getTimelineLastUsed 跳过 Keep-Alive 的 aria-hidden 隐藏页签，只读取可见页签的历史档位", () => {
+    const hiddenWrap = document.createElement("div");
+    hiddenWrap.setAttribute("aria-hidden", "true");
+    const hiddenInner = document.createElement("div");
+    hiddenInner.setAttribute("data-virtual-inner", "");
+    (hiddenInner as unknown as Record<string, unknown>).__reactFiber$test = {
+      memoizedProps: { session: { messages: [], activeEffort: "low" } },
+    };
+    hiddenWrap.appendChild(hiddenInner);
+
+    const visibleWrap = document.createElement("div");
+    visibleWrap.setAttribute("aria-hidden", "false");
+    const visibleInner = document.createElement("div");
+    visibleInner.setAttribute("data-virtual-inner", "");
+    (visibleInner as unknown as Record<string, unknown>).__reactFiber$test = {
+      memoizedProps: { session: { messages: [], activeEffort: "max" } },
+    };
+    visibleWrap.appendChild(visibleInner);
+
+    document.body.append(hiddenWrap, visibleWrap);
+    try {
+      expect(getTimelineLastUsed()?.lastUsedEffort).toBe("max");
+    } finally {
+      hiddenWrap.remove();
+      visibleWrap.remove();
+    }
+  });
+
+  it("首轮新会话生成中途分配真实 sessionId 后，待落地档位自动迁移到真实 sessionId，再次打开不丢失", async () => {
+    vi.useFakeTimers();
+    vi.mocked(invokeHost).mockClear();
+    const ACTIVE_KEY = "ccgui-next.activeSession:v1";
+    const previous = localStorage.getItem(ACTIVE_KEY);
+    const toolbar = document.createElement("div");
+    toolbar.className = "select-none";
+    const builtinBtn = document.createElement("button");
+    const pluginBtn = document.createElement("button");
+    pluginBtn.setAttribute("data-ccgui-plugin-btn", "true");
+    toolbar.append(builtinBtn, pluginBtn);
+    document.body.appendChild(toolbar);
+
+    try {
+      const initialSession: { engine: string; sessionId: string | null; workspacePath: string } = {
+        engine: "omp",
+        sessionId: null,
+        workspacePath: "/ws",
+      };
+      localStorage.setItem(ACTIVE_KEY, JSON.stringify(initialSession));
+      const footerComposer = {
+        memoizedProps: { active: initialSession, streaming: true },
+        return: null,
+      };
+      (builtinBtn as unknown as Record<string, unknown>).__reactFiber$test = {
+        memoizedProps: {
+          value: "omp",
+          onModelChange: vi.fn(),
+          onEffortChange: vi.fn(),
+          models: {},
+          efforts: {},
+        },
+        return: footerComposer,
+      };
+      (pluginBtn as unknown as Record<string, unknown>).__reactFiber$test = { return: footerComposer };
+
+      await applyModelSelectionToHost({
+        engine: "omp",
+        effort: "max",
+        anchor: pluginBtn,
+      });
+      expect(getDeferredSelectionFor("omp", null, "/ws")).toEqual({ effort: "max" });
+
+      // 生成中途引擎分配了真实 sessionId，但本轮仍在 streaming=true
+      footerComposer.memoizedProps.active = { engine: "omp", sessionId: "s-migrated", workspacePath: "/ws" };
+      localStorage.setItem(ACTIVE_KEY, JSON.stringify(footerComposer.memoizedProps.active));
+      await vi.advanceTimersByTimeAsync(300);
+
+      expect(getDeferredSelectionFor("omp", "s-migrated", "/ws")).toEqual({ effort: "max" });
+      expect(getDeferredSelectionFor("omp", null, "/ws")).toBeNull();
+    } finally {
+      toolbar.remove();
+      if (previous === null) localStorage.removeItem(ACTIVE_KEY);
+      else localStorage.setItem(ACTIVE_KEY, previous);
       disposeDeferredSelections();
       vi.useRealTimers();
     }

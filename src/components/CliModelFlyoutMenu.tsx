@@ -71,8 +71,11 @@ import {
   beginHostSelectionSwitch,
   captureHostSessionGuard,
   endHostSelectionSwitch,
+  getDeferredSelectionFor,
+  normalizeEffort,
   retargetHostEngine,
   SESSION_CHANGED_MESSAGE,
+  subscribeDeferredSelections,
   hostSessionSelectionError as sessionSelectionError,
 } from "../sync-host";
 import { useSessionDisplay, withSessionDisplay } from "../session-display";
@@ -124,6 +127,8 @@ export function CliModelFlyoutMenu({
   onClose,
 }: Props) {
   const sessionDisplay = useSessionDisplay(triggerRef);
+  const [pendingRevision, setPendingRevision] = useState(0);
+  useEffect(() => subscribeDeferredSelections(() => setPendingRevision((n) => n + 1)), []);
   const [state, setState] = useState<PluginState>(() => withSessionDisplay(initialState, sessionDisplay));
   const [showThemePanel, setShowThemePanel] = useState(false);
   const [engines, setEngines] = useState<EngineItemRule[]>(
@@ -203,6 +208,15 @@ export function CliModelFlyoutMenu({
       setLoadingChannels(true);
       setActiveEngine(sessionDisplay.selectedCli);
     }
+    const pending = getDeferredSelectionFor(
+      sessionDisplay.selectedCli,
+      sessionDisplay.sessionId,
+      sessionDisplay.workspacePath,
+    );
+    const pendingEffort = pending?.effort ? normalizeEffort(pending.effort) : undefined;
+    const pendingModel = pending?.model !== undefined
+      ? pending.model.replace(/\[1m\]$/i, "").trim()
+      : undefined;
     setState(prev => {
       const next = withSessionDisplay(prev, sessionDisplay);
       const pinned = committedSelection.current;
@@ -215,12 +229,19 @@ export function CliModelFlyoutMenu({
           ...(pinned.channel ? pinned.channel : {}),
         };
       }
+      if (pendingEffort || pendingModel !== undefined) {
+        return {
+          ...next,
+          ...(pendingModel !== undefined ? { selectedModel: pendingModel } : {}),
+          effort: pendingEffort || prev.effort || next.effort,
+        };
+      }
       return {
         ...next,
         effort: prev.effort || next.effort,
       };
     });
-  }, [sessionDisplay]);
+  }, [sessionDisplay, pendingRevision]);
 
   useEffect(() => {
     let positionFrame = 0;
@@ -679,7 +700,7 @@ export function CliModelFlyoutMenu({
   const selectionError = (model: string) => sessionSelectionError(activeEngine, triggerRef?.current) ||
     (engines.find((engine) => engine.id === activeEngine)?.disabled ? "当前 CLI 不可用" : null) ||
     modelSelectionError(activeEngine, model, compatibilityFor(model));
-  const commitSelection = async (nextState: PluginState, options?: { silent?: boolean }) => {
+  const commitSelection = async (nextState: PluginState, options?: { silent?: boolean; effortOnly?: boolean }) => {
     if (busy || selectionPending.current) return false;
     const targetModel = (nextState.selectedModel || "").trim();
     const hostModel = qualifyEngineModel(activeEngine, activeChannel, targetModel);
@@ -737,10 +758,10 @@ export function CliModelFlyoutMenu({
       const enable1M = (activeEngine === "claude" || activeEngine === "codex" || activeEngine === "omp" || activeEngine === "pi") ? Boolean(nextState.enable1MContext) : false;
       await applyModelSelectionToHost({
         engine: activeEngine,
-        model: hostModel,
+        model: options?.effortOnly ? undefined : hostModel,
         effort: nextState.effort,
         enable1M,
-        compatibility: compatibilityFor(targetModel) || compatibilityFor(hostModel),
+        compatibility: options?.effortOnly ? undefined : (compatibilityFor(targetModel) || compatibilityFor(hostModel)),
         ctx,
         anchor: triggerRef?.current,
       });
@@ -865,7 +886,7 @@ export function CliModelFlyoutMenu({
     } else {
       committedSelection.current = null;
     }
-    return commitSelection({ ...state, effort }, { silent: true });
+    return commitSelection({ ...state, effort }, { silent: true, effortOnly: true });
   };
 
   const handleToggle1M = async (enabled: boolean) => {

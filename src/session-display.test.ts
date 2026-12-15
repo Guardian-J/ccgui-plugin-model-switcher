@@ -1,9 +1,17 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readSessionDisplay, resolveSessionRecovery, withSessionDisplay } from "./session-display";
 import { DEFAULT_STATE } from "./constants";
 import type { CustomPluginChannel } from "./types";
 import { isModelRequiredBlocked } from "./send-guard";
-import type { HostCliMenuProps } from "./sync-host";
+import { applyModelSelectionToHost, disposeDeferredSelections, type HostCliMenuProps } from "./sync-host";
+
+vi.mock("./host-transport", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    invokeHost: vi.fn(async () => ({})),
+  };
+});
 
 const ACTIVE_KEY = "ccgui-next.activeSession:v1";
 
@@ -369,5 +377,66 @@ describe("resolveSessionRecovery 会话切换恢复边界", () => {
       },
     };
     expect(resolveSessionRecovery(display, savedState)).toBeNull();
+  });
+});
+
+describe("withSessionDisplay 生成中待落地选择叠加", () => {
+  it("会话进行中切换档位后再次读取视图，优先展示待落地档位而不是进行中会话的旧档位", async () => {
+    const ACTIVE_KEY = "ccgui-next.activeSession:v1";
+    const previous = localStorage.getItem(ACTIVE_KEY);
+    const toolbar = document.createElement("div");
+    toolbar.className = "select-none";
+    const builtinBtn = document.createElement("button");
+    const pluginBtn = document.createElement("button");
+    pluginBtn.setAttribute("data-ccgui-plugin-btn", "true");
+    toolbar.append(builtinBtn, pluginBtn);
+    document.body.appendChild(toolbar);
+
+    try {
+      const currentSession = { engine: "omp", sessionId: "s-reopen", workspacePath: "/ws" };
+      localStorage.setItem(ACTIVE_KEY, JSON.stringify(currentSession));
+      const footerComposer = {
+        memoizedProps: { active: currentSession, streaming: true },
+        return: null,
+      };
+      (builtinBtn as unknown as Record<string, unknown>).__reactFiber$test = {
+        memoizedProps: {
+          value: "omp",
+          onModelChange: () => {},
+          onEffortChange: () => {},
+          models: { omp: "gemini-4-neon" },
+          efforts: { omp: "medium" },
+        },
+        return: footerComposer,
+      };
+      (pluginBtn as unknown as Record<string, unknown>).__reactFiber$test = { return: footerComposer };
+
+      await applyModelSelectionToHost({
+        engine: "omp",
+        effort: "xhigh",
+        anchor: pluginBtn,
+      });
+
+      // 再次打开弹窗：宿主 sessionDisplay 依然报告进行中会话的旧档位 medium，
+      // withSessionDisplay 必须叠加待落地档位 xhigh，绝不重置回 medium。
+      const display = {
+        sessionKey: '["omp","s-reopen","/ws",true]',
+        stableKey: '["omp","s-reopen","/ws"]',
+        workspacePath: "/ws",
+        sessionId: "s-reopen",
+        selectedCli: "omp" as const,
+        selectedModel: "gemini-4-neon",
+        effort: "medium" as const,
+        enable1MContext: false,
+        selectedProviderId: "",
+      };
+      const merged = withSessionDisplay({ ...DEFAULT_STATE, selectedCli: "omp", effort: "xhigh" }, display);
+      expect(merged.effort).toBe("xhigh");
+    } finally {
+      toolbar.remove();
+      if (previous === null) localStorage.removeItem(ACTIVE_KEY);
+      else localStorage.setItem(ACTIVE_KEY, previous);
+      disposeDeferredSelections();
+    }
   });
 });
