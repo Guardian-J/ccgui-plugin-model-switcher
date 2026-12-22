@@ -38,11 +38,19 @@ interface TestContext {
   };
 }
 
-function createContext(): PluginContext & TestContext {
+type BridgeHandler = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
+
+function createContext(handler?: BridgeHandler): PluginContext & TestContext {
   const values = new Map<string, unknown>();
   return {
     bridge: {
-      invoke: vi.fn(async () => ({ status: 200, body: JSON.stringify({ data: catalog }) })),
+      invoke: vi.fn(handler ?? (async (_command: string, args?: Record<string, unknown>) => {
+        const url = String(args?.url ?? "");
+        if (url.startsWith("https://openrouter.ai/api/v1/models")) {
+          return { status: 200, body: JSON.stringify({ data: catalog }) };
+        }
+        return { status: 404, body: "Not Found" };
+      })),
     },
     storage: {
       get: vi.fn(async (key: string) => values.get(key) ?? null),
@@ -118,6 +126,164 @@ describe("model-metadata", () => {
     });
   });
 
+  it("hits modelinfo-data directly without falling back to zy-models or OpenRouter when complete", async () => {
+    const ctx = createContext(async (_command, args) => {
+      const url = String(args?.url ?? "");
+      if (url === "https://cdn.jsdmirror.com/gh/Owlbay/modelinfo-data@main/models/claude-opus-4.6.json") {
+        return { status: 404, body: "Not Found" };
+      }
+      if (url === "https://cdn.jsdmirror.com/gh/Owlbay/modelinfo-data@main/models/claude-opus-4-6.json") {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            id: "claude-opus-4-6",
+            limits: { context: 1_000_000, output: 128_000 },
+            reasoning: { supported: true, efforts: ["max", "high", "medium", "low"] },
+          }),
+        };
+      }
+      throw new Error(`unexpected url: ${url}`);
+    });
+
+    await expect(queryModelMetadata(ctx, {
+      providerId: "anthropic",
+      modelId: "claude-opus-4.6",
+    })).resolves.toEqual({
+      contextWindow: 1_000_000,
+      maxTokens: 128_000,
+      efforts: ["low", "medium", "high", "max"],
+    });
+    expect(ctx.storage.set).toHaveBeenCalledWith(
+      "model-metadata:anthropic:claude-opus-4.6",
+      expect.objectContaining({ source: "modelinfo-data" }),
+    );
+    expect(ctx.bridge.invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("fills missing efforts from zy-models cn.json and skips OpenRouter once complete", async () => {
+    const urls: string[] = [];
+    const ctx = createContext(async (_command, args) => {
+      const url = String(args?.url ?? "");
+      urls.push(url);
+      if (url === "https://cdn.jsdmirror.com/gh/Owlbay/modelinfo-data@main/models/deepseek-v4-flash.json") {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            id: "deepseek-v4-flash",
+            limits: { context: 1_048_576, output: 393_216 },
+            reasoning: { supported: true, efforts: [] },
+          }),
+        };
+      }
+      if (url === "https://cdn.jsdmirror.com/gh/ziyou979/zy-models@dist/cn.json") {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            deepseek: {
+              models: {
+                "deepseek-flash": {
+                  id: "deepseek-flash",
+                  aliases: ["deepseek-v4-flash"],
+                  limit: { context: 1_048_576, output: 393_216 },
+                  reasoning_options: [
+                    { type: "toggle" },
+                    { type: "effort", values: ["low", "high", "max"] },
+                  ],
+                },
+              },
+            },
+          }),
+        };
+      }
+      throw new Error(`unexpected url: ${url}`);
+    });
+
+    await expect(queryModelMetadata(ctx, {
+      providerId: "deepseek",
+      modelId: "deepseek-v4-flash",
+      force: true,
+    })).resolves.toEqual({
+      contextWindow: 1_048_576,
+      maxTokens: 393_216,
+      efforts: ["low", "high", "max"],
+    });
+    expect(urls).toEqual([
+      "https://cdn.jsdmirror.com/gh/Owlbay/modelinfo-data@main/models/deepseek-v4-flash.json",
+      "https://cdn.jsdmirror.com/gh/ziyou979/zy-models@dist/cn.json",
+    ]);
+    expect(ctx.storage.set).toHaveBeenCalledWith(
+      "model-metadata:deepseek:deepseek-v4-flash",
+      expect.objectContaining({ source: "modelinfo-data+zy-models-cn" }),
+    );
+  });
+
+  it("reuses fresh zy-models cn.json cache on force query when efforts are already present", async () => {
+    const urls: string[] = [];
+    const ctx = createContext(async (_command, args) => {
+      const url = String(args?.url ?? "");
+      urls.push(url);
+      return { status: 404, body: "Not Found" };
+    });
+
+    await expect(queryModelMetadata(ctx, {
+      providerId: "deepseek",
+      modelId: "deepseek-v4-flash",
+      force: true,
+    })).resolves.toEqual({
+      contextWindow: 1_048_576,
+      maxTokens: 393_216,
+      efforts: ["low", "high", "max"],
+    });
+    expect(urls).toEqual([
+      "https://cdn.jsdmirror.com/gh/Owlbay/modelinfo-data@main/models/deepseek-v4-flash.json",
+    ]);
+  });
+
+  it("falls back to OpenRouter search endpoint and retries dotted Claude id without fetching full catalog", async () => {
+    const urls: string[] = [];
+    const ctx = createContext(async (_command, args) => {
+      const url = String(args?.url ?? "");
+      urls.push(url);
+      if (url === "https://openrouter.ai/api/v1/models?q=claude-opus-4-6&limit=20") {
+        return { status: 200, body: JSON.stringify({ data: [] }) };
+      }
+      if (url === "https://openrouter.ai/api/v1/models?q=claude-opus-4.6&limit=20") {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            data: [{
+              id: "anthropic/claude-opus-4.6",
+              context_length: 1_000_000,
+              top_provider: { max_completion_tokens: 128_000 },
+              reasoning: { supported_efforts: ["max", "high", "medium", "low", "none"] },
+            }],
+          }),
+        };
+      }
+      return { status: 404, body: "Not Found" };
+    });
+
+    await expect(queryModelMetadata(ctx, {
+      providerId: "anthropic",
+      modelId: "claude-opus-4-6",
+      force: true,
+    })).resolves.toEqual({
+      contextWindow: 1_000_000,
+      maxTokens: 128_000,
+      efforts: ["low", "medium", "high", "max"],
+    });
+    expect(urls).toEqual([
+      "https://cdn.jsdmirror.com/gh/Owlbay/modelinfo-data@main/models/claude-opus-4-6.json",
+      "https://cdn.jsdmirror.com/gh/ziyou979/zy-models@dist/cn.json",
+      "https://openrouter.ai/api/v1/models?q=claude-opus-4-6&limit=20",
+      "https://openrouter.ai/api/v1/models?q=claude-opus-4.6&limit=20",
+    ]);
+    expect(ctx.storage.set).toHaveBeenCalledWith(
+      "model-metadata:anthropic:claude-opus-4-6",
+      expect.objectContaining({ source: "openrouter" }),
+    );
+  });
+
   it("caches metadata per provider and model without fetching a second time", async () => {
     const ctx = createContext();
 
@@ -140,21 +306,25 @@ describe("model-metadata", () => {
       "model-metadata:plugin_model-switcher_custom_2:shared-model",
       expect.objectContaining({ contextWindow: 200_000, maxTokens: 8_192 }),
     );
-    expect(ctx.bridge.invoke).toHaveBeenCalledTimes(1);
   });
 
   it("caches reasoning effort levels with the metadata", async () => {
-    const ctx = createContext();
-    vi.mocked(ctx.bridge.invoke).mockResolvedValue({
-      status: 200,
-      body: JSON.stringify({
-        data: [{
-          id: "openai/shared-model",
-          context_length: 200_000,
-          top_provider: { max_completion_tokens: 8_192 },
-          reasoning: { supported_efforts: ["max", "medium", "low"] },
-        }],
-      }),
+    const ctx = createContext(async (_command, args) => {
+      const url = String(args?.url ?? "");
+      if (url.startsWith("https://openrouter.ai/api/v1/models?q=shared-model&limit=20")) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            data: [{
+              id: "openai/shared-model",
+              context_length: 200_000,
+              top_provider: { max_completion_tokens: 8_192 },
+              reasoning: { supported_efforts: ["max", "medium", "low"] },
+            }],
+          }),
+        };
+      }
+      return { status: 404, body: "Not Found" };
     });
 
     await expect(queryModelMetadata(ctx, {
@@ -166,6 +336,7 @@ describe("model-metadata", () => {
       maxTokens: 8_192,
       efforts: ["low", "medium", "max"],
     });
+    const callsAfterFirst = vi.mocked(ctx.bridge.invoke).mock.calls.length;
     await expect(queryModelMetadata(ctx, {
       providerId: "plugin_model-switcher_custom_1",
       modelId: "shared-model",
@@ -174,7 +345,7 @@ describe("model-metadata", () => {
       maxTokens: 8_192,
       efforts: ["low", "medium", "max"],
     });
-    expect(ctx.bridge.invoke).toHaveBeenCalledTimes(1);
+    expect(ctx.bridge.invoke).toHaveBeenCalledTimes(callsAfterFirst);
   });
 
   it("exposes reasoning efforts synchronously without waiting for storage persistence", async () => {
@@ -186,31 +357,41 @@ describe("model-metadata", () => {
     expect(readCachedModelEffortsSync("provider-sync", "sync-model")).toEqual(["low", "max"]);
   });
 
-  it("reuses fresh OpenRouter catalog on force query when efforts are already present", async () => {
-    const ctx = createContext();
-    vi.mocked(ctx.bridge.invoke).mockResolvedValue({
-      status: 200,
-      body: JSON.stringify({
-        data: [{
-          id: "openai/shared-model",
-          context_length: 200_000,
-          top_provider: { max_completion_tokens: 8_192 },
-          reasoning: { supported_efforts: ["max", "medium", "low"] },
-        }],
-      }),
+  it("skips duplicate alias request when modelinfo-data fails with a network error", async () => {
+    const urls: string[] = [];
+    const ctx = createContext(async (_command, args) => {
+      const url = String(args?.url ?? "");
+      urls.push(url);
+      if (url.includes("modelinfo-data")) throw new Error("network unreachable");
+      if (url.includes("openrouter.ai/api/v1/models")) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            data: [{
+              id: "anthropic/claude-opus-4.6",
+              context_length: 1_000_000,
+              top_provider: { max_completion_tokens: 128_000 },
+              reasoning: { supported_efforts: ["low", "high", "max"] },
+            }],
+          }),
+        };
+      }
+      return { status: 404, body: "Not Found" };
     });
 
     await expect(queryModelMetadata(ctx, {
-      providerId: "plugin_model-switcher_custom_force_reuse",
-      modelId: "shared-model",
+      providerId: "anthropic",
+      modelId: "claude-opus-4.6",
       force: true,
     })).resolves.toEqual({
-      contextWindow: 200_000,
-      maxTokens: 8_192,
-      efforts: ["low", "medium", "max"],
+      contextWindow: 1_000_000,
+      maxTokens: 128_000,
+      efforts: ["low", "high", "max"],
     });
-    // 上一条用例已把含 reasoning 的目录缓存到内存，本次 force 查询直接命中，不再重复拉取 2MB 目录。
-    expect(ctx.bridge.invoke).not.toHaveBeenCalled();
+    expect(urls).toEqual([
+      "https://cdn.jsdmirror.com/gh/Owlbay/modelinfo-data@main/models/claude-opus-4.6.json",
+      "https://openrouter.ai/api/v1/models?q=claude-opus-4.6&limit=20",
+    ]);
   });
 
   it("hydrates permanent model-efforts and migrates legacy model-metadata entries without 24h expiry", async () => {

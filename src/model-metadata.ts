@@ -48,7 +48,10 @@ interface OpenRouterMatch extends ModelMetadata {
   score: number;
 }
 
-const OPENROUTER_URL = "https://openrouter.ai/api/v1/models";
+const MODELINFO_DATA_BASE_URL = "https://cdn.jsdmirror.com/gh/Owlbay/modelinfo-data@main/models";
+const ZY_MODELS_CN_URL = "https://cdn.jsdmirror.com/gh/ziyou979/zy-models@dist/cn.json";
+const OPENROUTER_SEARCH_URL = "https://openrouter.ai/api/v1/models";
+const OPENROUTER_SEARCH_LIMIT = 20;
 const MODEL_METADATA_TTL_MS = 24 * 60 * 60 * 1000;
 const MODEL_EFFORTS_STORAGE_KEY = "model-efforts";
 const EFFORTS_SYNC_MAP_KEY = "ccgui.model-switcher.model-efforts:v1";
@@ -57,9 +60,9 @@ const memoryEfforts = new Map<string, EffortLevel[]>();
 const effortListeners = new Set<() => void>();
 let lastRawLocalMap: string | null = null;
 let hydratePromise: Promise<void> | null = null;
-let catalogCache: OpenRouterEntry[] | null = null;
-let catalogExpiresAt = 0;
-let catalogPromise: Promise<OpenRouterEntry[] | null> | null = null;
+let zyCnCache: OpenRouterEntry[] | null = null;
+let zyCnExpiresAt = 0;
+let zyCnPromise: Promise<OpenRouterEntry[] | null> | null = null;
 
 function sameEffortList(
   a: readonly EffortLevel[] | undefined,
@@ -353,16 +356,16 @@ function baseUrlAliases(baseUrl?: string): string[] {
     if (host.includes("openai.com")) return ["openai", "chatgpt"];
     if (host.includes("anthropic.com")) return ["anthropic"];
     if (host.includes("deepseek.com")) return ["deepseek"];
-    if (host.includes("moonshot")) return ["moonshotai", "moonshot"];
+    if (host.includes("moonshot")) return ["moonshotai", "moonshotai-cn", "moonshot"];
     if (host.includes("x.ai") || host.includes("xai")) return ["x-ai", "xai", "grok"];
     if (host.includes("openrouter.ai")) return ["openrouter"];
     if (host.includes("groq.com")) return ["groq"];
-    if (host.includes("siliconflow.cn")) return ["siliconflow"];
-    if (host.includes("aliyuncs.com")) return ["alibaba", "qwen"];
-    if (host.includes("volces.com")) return ["bytedance", "doubao"];
-    if (host.includes("minimax")) return ["minimax"];
-    if (host.includes("z.ai") || host.includes("zhipuai")) return ["z-ai", "glm", "zhipu"];
-    if (host.includes("kimi")) return ["moonshotai", "kimi"];
+    if (host.includes("siliconflow.cn")) return ["siliconflow", "siliconflow-cn"];
+    if (host.includes("aliyuncs.com")) return ["alibaba", "alibaba-cn", "qwen"];
+    if (host.includes("volces.com")) return ["bytedance", "volcengine", "doubao"];
+    if (host.includes("minimax")) return ["minimax", "minimax-cn"];
+    if (host.includes("z.ai") || host.includes("zhipuai")) return ["z-ai", "zhipuai", "glm", "zhipu"];
+    if (host.includes("kimi")) return ["moonshotai", "moonshotai-cn", "kimi"];
     if (host.includes("gemini") || host.includes("generativelanguage")) return ["google"];
   } catch {
     // Relay Base URLs are user input; only known vendors become metadata aliases.
@@ -387,7 +390,19 @@ function entryMaxTokens(entry: OpenRouterEntry): number | undefined {
   return positiveInteger(entry.top_provider?.max_completion_tokens ?? entry.max_completion_tokens);
 }
 
-function parseReasoningEfforts(record: Record<string, unknown>): EffortLevel[] | undefined {
+interface ReasoningEffortFields {
+  supported_efforts?: unknown;
+  supportedEfforts?: unknown;
+  supported_reasoning_efforts?: unknown;
+  supportedReasoningEfforts?: unknown;
+  reasoning_efforts?: unknown;
+  reasoningEfforts?: unknown;
+  efforts?: unknown;
+  levels?: unknown;
+  reasoning?: unknown;
+}
+
+function parseReasoningEfforts(record: ReasoningEffortFields): EffortLevel[] | undefined {
   const direct = normalizeEffortLevels(
     record.supported_efforts ??
     record.supportedEfforts ??
@@ -401,7 +416,7 @@ function parseReasoningEfforts(record: Record<string, unknown>): EffortLevel[] |
 
   const reasoning = record.reasoning;
   if (!reasoning || typeof reasoning !== "object" || Array.isArray(reasoning)) return undefined;
-  const nested = reasoning as Record<string, unknown>;
+  const nested = reasoning as ReasoningEffortFields;
   return normalizeEffortLevels(
     nested.supported_efforts ??
     nested.supportedEfforts ??
@@ -437,7 +452,7 @@ export function lookupOpenRouterMetadata(
     if (score === 0) continue;
     const contextWindow = entryContext(entry);
     const maxTokens = entryMaxTokens(entry);
-    const efforts = parseReasoningEfforts(entry as unknown as Record<string, unknown>);
+    const efforts = parseReasoningEfforts(entry);
     if (contextWindow === undefined && maxTokens === undefined && !efforts) continue;
     let adjusted = score;
     if (vendor && vendorHints.has(vendor)) adjusted += 0.5;
@@ -465,37 +480,286 @@ export function lookupOpenRouterMetadata(
   };
 }
 
-function unwrapBridgeBody(response: { status: number; body: string }): OpenRouterCatalog {
+function unwrapBridgeJson<T>(response: { status: number; body: string }): T {
   if (response.status < 200 || response.status >= 300) {
     throw new Error(`HTTP ${response.status}`);
   }
-  return JSON.parse(response.body) as OpenRouterCatalog;
+  return JSON.parse(response.body) as T;
 }
 
-async function loadOpenRouterCatalog(ctx: PluginContext, force: boolean): Promise<OpenRouterEntry[] | null> {
-  if (!force) {
-    if (catalogCache && catalogExpiresAt > Date.now()) return catalogCache;
-    if (catalogPromise) return catalogPromise;
-  }
+interface ModelInfoFile {
+  limits?: {
+    context?: unknown;
+    output?: unknown;
+  };
+  context_window?: unknown;
+  context_length?: unknown;
+  max_output_tokens?: unknown;
+  max_tokens?: unknown;
+  reasoning?: unknown;
+  supported_efforts?: unknown;
+  supportedEfforts?: unknown;
+  supported_reasoning_efforts?: unknown;
+  supportedReasoningEfforts?: unknown;
+  reasoning_efforts?: unknown;
+  reasoningEfforts?: unknown;
+  efforts?: unknown;
+}
 
-  const pending = ctx.bridge.invoke<{ status: number; body: string }>("plugin_http_request", {
-    method: "GET",
-    url: OPENROUTER_URL,
-    headers: { Accept: "application/json" },
-  }).then(unwrapBridgeBody).then((catalog) => {
-    catalogCache = Array.isArray(catalog?.data) ? catalog.data : [];
-    catalogExpiresAt = Date.now() + MODEL_METADATA_TTL_MS;
-    return catalogCache;
-  }).catch((error) => {
-    console.warn("[model-switcher] 读取 OpenRouter 模型元数据失败:", error);
-    catalogCache = null;
-    catalogExpiresAt = 0;
-    return null;
-  }).finally(() => {
-    if (catalogPromise === pending) catalogPromise = null;
-  });
-  catalogPromise = pending;
-  return pending;
+interface ZyReasoningOption {
+  type?: unknown;
+  values?: unknown;
+}
+
+interface ZyModelRecord {
+  id?: unknown;
+  name?: unknown;
+  limit?: {
+    context?: unknown;
+    output?: unknown;
+  };
+  aliases?: unknown;
+  reasoning_options?: unknown;
+  reasoning?: unknown;
+  supported_efforts?: unknown;
+  reasoning_efforts?: unknown;
+  efforts?: unknown;
+}
+
+interface ZyProviderRecord {
+  models?: Record<string, ZyModelRecord>;
+}
+
+function modelInfoSlugCandidates(modelId: string): string[] {
+  const cleaned = cleanForMatch(modelId);
+  if (!cleaned) return [];
+  const last = cleaned.split("/").pop() ?? "";
+  const rawList = [last];
+  if (last.includes(".")) rawList.push(last.replace(/\./g, "-"));
+  const result: string[] = [];
+  for (const item of rawList) {
+    if (!item || !/^[a-z0-9._-]+$/.test(item)) continue;
+    if (!result.includes(item)) result.push(item);
+  }
+  return result;
+}
+
+function parseModelInfoMetadata(raw: unknown): ModelMetadata | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as ModelInfoFile;
+  const limits = record.limits && typeof record.limits === "object" && !Array.isArray(record.limits)
+    ? record.limits
+    : undefined;
+  const contextWindow = positiveInteger(limits?.context ?? record.context_window ?? record.context_length);
+  const maxTokens = positiveInteger(limits?.output ?? record.max_output_tokens ?? record.max_tokens);
+  const efforts = parseReasoningEfforts(record);
+  if (contextWindow === undefined && maxTokens === undefined && !efforts) return null;
+  return {
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(efforts ? { efforts } : {}),
+  };
+}
+
+const CDN_NETWORK_FAILURE_TTL_MS = 5 * 60 * 1000;
+let jsdmirrorUnavailableUntil = 0;
+
+async function queryModelInfoData(ctx: PluginContext, modelId: string): Promise<ModelMetadata | null> {
+  if (Date.now() < jsdmirrorUnavailableUntil) return null;
+  for (const slug of modelInfoSlugCandidates(modelId)) {
+    try {
+      const response = await ctx.bridge.invoke<{ status: number; body: string }>("plugin_http_request", {
+        method: "GET",
+        url: `${MODELINFO_DATA_BASE_URL}/${encodeURIComponent(slug)}.json`,
+        headers: { Accept: "application/json" },
+      });
+      if (response.status === 404) continue;
+      if (response.status >= 500 || response.status === 429) {
+        jsdmirrorUnavailableUntil = Date.now() + CDN_NETWORK_FAILURE_TTL_MS;
+        return null;
+      }
+      const parsed = parseModelInfoMetadata(unwrapBridgeJson<unknown>(response));
+      if (parsed) return parsed;
+    } catch (error) {
+      console.warn("[model-switcher] 读取 modelinfo-data 单模型元数据失败:", error);
+      // 同一域名网络异常时熔断 5 分钟，跳过后续别名请求与同域名目录请求，立即降级到 OpenRouter。
+      jsdmirrorUnavailableUntil = Date.now() + CDN_NETWORK_FAILURE_TTL_MS;
+      return null;
+    }
+  }
+  return null;
+}
+
+function parseReasoningOptionsEfforts(options: unknown): EffortLevel[] | undefined {
+  if (!Array.isArray(options)) return undefined;
+  const collected: string[] = [];
+  for (const option of options) {
+    if (!option || typeof option !== "object" || Array.isArray(option)) continue;
+    const typed = option as ZyReasoningOption;
+    if (typed.type === "effort" && Array.isArray(typed.values)) {
+      for (const value of typed.values) {
+        if (typeof value === "string") collected.push(value);
+      }
+    }
+  }
+  return normalizeEffortLevels(collected);
+}
+
+function flattenZyModelsCatalog(raw: unknown): OpenRouterEntry[] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+  const providers = raw as Record<string, ZyProviderRecord>;
+  const entries: OpenRouterEntry[] = [];
+  for (const [providerId, provider] of Object.entries(providers)) {
+    if (!provider || typeof provider !== "object" || Array.isArray(provider)) continue;
+    if (!provider.models || typeof provider.models !== "object" || Array.isArray(provider.models)) continue;
+    for (const [modelKey, model] of Object.entries(provider.models)) {
+      if (!model || typeof model !== "object" || Array.isArray(model)) continue;
+      const limit = model.limit && typeof model.limit === "object" && !Array.isArray(model.limit)
+        ? model.limit
+        : undefined;
+      const idValue = typeof model.id === "string" && model.id.trim() ? model.id.trim() : modelKey;
+      const efforts = parseReasoningOptionsEfforts(model.reasoning_options)
+        ?? parseReasoningEfforts(model);
+      const baseEntry: OpenRouterEntry = {
+        id: idValue.includes("/") ? idValue : `${providerId}/${idValue}`,
+        name: model.name,
+        context_length: limit?.context,
+        max_completion_tokens: limit?.output,
+        ...(efforts ? { efforts } : {}),
+      };
+      entries.push(baseEntry);
+      if (Array.isArray(model.aliases)) {
+        for (const alias of model.aliases) {
+          if (typeof alias !== "string" || !alias.trim()) continue;
+          const trimmed = alias.trim();
+          entries.push({
+            ...baseEntry,
+            id: trimmed.includes("/") ? trimmed : `${providerId}/${trimmed}`,
+          });
+        }
+      }
+    }
+  }
+  return entries;
+}
+
+async function loadZyModelsCnCatalog(ctx: PluginContext, force: boolean): Promise<OpenRouterEntry[] | null> {
+  if (!force) {
+    if (zyCnCache && zyCnExpiresAt > Date.now()) return zyCnCache;
+    if (zyCnPromise) return zyCnPromise;
+  }
+  if (Date.now() < jsdmirrorUnavailableUntil) return zyCnCache;
+
+  const pending = (async (): Promise<OpenRouterEntry[] | null> => {
+    let response: { status: number; body: string };
+    try {
+      response = await ctx.bridge.invoke<{ status: number; body: string }>("plugin_http_request", {
+        method: "GET",
+        url: ZY_MODELS_CN_URL,
+        headers: { Accept: "application/json" },
+      });
+    } catch (error) {
+      console.warn("[model-switcher] 读取 zy-models 国内模型目录失败:", error);
+      jsdmirrorUnavailableUntil = Date.now() + CDN_NETWORK_FAILURE_TTL_MS;
+      zyCnCache = null;
+      zyCnExpiresAt = 0;
+      return null;
+    }
+    if (response.status >= 500 || response.status === 429) {
+      jsdmirrorUnavailableUntil = Date.now() + CDN_NETWORK_FAILURE_TTL_MS;
+      return zyCnCache;
+    }
+    if (response.status === 404) {
+      return zyCnCache;
+    }
+    try {
+      const catalog = unwrapBridgeJson<unknown>(response);
+      zyCnCache = flattenZyModelsCatalog(catalog);
+      zyCnExpiresAt = Date.now() + MODEL_METADATA_TTL_MS;
+      return zyCnCache;
+    } catch (error) {
+      console.warn("[model-switcher] 读取 zy-models 国内模型目录失败:", error);
+      zyCnCache = null;
+      zyCnExpiresAt = 0;
+      return null;
+    }
+  })();
+  zyCnPromise = pending;
+  try {
+    return await pending;
+  } finally {
+    if (zyCnPromise === pending) zyCnPromise = null;
+  }
+}
+
+function openRouterSearchCandidates(modelId: string): string[] {
+  const cleaned = cleanForMatch(modelId);
+  if (!cleaned) return [];
+  const last = cleaned.split("/").pop() ?? cleaned;
+  const candidates = [last];
+  // Claude 等模型在 OpenRouter 使用点号（claude-opus-4.6），而 Anthropic 原生 ID 使用连字符（claude-opus-4-6）。
+  const dotted = last.replace(/(\d)-(\d)(?=$|[-:])/g, "$1.$2");
+  if (dotted !== last) candidates.push(dotted);
+  return candidates;
+}
+
+async function searchOpenRouterMetadata(
+  ctx: PluginContext,
+  query: Pick<ModelMetadataQuery, "providerId" | "modelId" | "baseUrl" | "knownContextWindow">,
+): Promise<ModelMetadata | null> {
+  for (const searchTerm of openRouterSearchCandidates(query.modelId)) {
+    const params = new URLSearchParams({
+      q: searchTerm,
+      limit: String(OPENROUTER_SEARCH_LIMIT),
+    });
+    try {
+      const response = await ctx.bridge.invoke<{ status: number; body: string }>("plugin_http_request", {
+        method: "GET",
+        url: `${OPENROUTER_SEARCH_URL}?${params.toString()}`,
+        headers: { Accept: "application/json" },
+      });
+      const catalog = unwrapBridgeJson<OpenRouterCatalog>(response);
+      const entries = Array.isArray(catalog?.data) ? catalog.data : [];
+      if (entries.length === 0) continue;
+      // 搜索词由连字符改为点号时同步更新匹配目标，保证 lookupOpenRouterMetadata 能精确命中。
+      const hit = lookupOpenRouterMetadata(entries, {
+        ...query,
+        modelId: searchTerm,
+      });
+      if (hit) return hit;
+    } catch (error) {
+      console.warn("[model-switcher] 搜索 OpenRouter 模型元数据失败:", error);
+      // 同一域名网络异常时跳过后续搜索词，立即返回。
+      return null;
+    }
+  }
+  return null;
+}
+
+function hasCompleteMetadata(metadata: ModelMetadata | null): boolean {
+  return Boolean(
+    metadata
+    && metadata.contextWindow !== undefined
+    && metadata.maxTokens !== undefined
+    && metadata.efforts?.length,
+  );
+}
+
+function mergeMetadataFields(
+  primary: ModelMetadata | null,
+  fallback: ModelMetadata | null,
+): ModelMetadata | null {
+  if (!primary) return fallback;
+  if (!fallback) return primary;
+  const contextWindow = primary.contextWindow ?? fallback.contextWindow;
+  const maxTokens = primary.maxTokens ?? fallback.maxTokens;
+  const efforts = primary.efforts?.length ? primary.efforts : fallback.efforts;
+  if (contextWindow === undefined && maxTokens === undefined && !efforts?.length) return null;
+  return {
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(efforts?.length ? { efforts } : {}),
+  };
 }
 
 function readStorageMetadata(value: unknown): CachedModelMetadata | null {
@@ -582,16 +846,50 @@ export async function queryModelMetadata(
     if (cached) return cached;
   }
 
-  // 内存 OpenRouter 目录仍在 TTL 内且已命中含推理强度的条目时直接复用，避免每次点查询都重新下载 2MB+ JSON。
-  let catalog = await loadOpenRouterCatalog(ctx, false);
-  let metadata = lookupOpenRouterMetadata(catalog, query);
-  if (query.force && (!metadata || !metadata.efforts?.length)) {
-    catalog = await loadOpenRouterCatalog(ctx, true);
-    metadata = lookupOpenRouterMetadata(catalog, query);
+  let metadata: ModelMetadata | null = null;
+  const sources: string[] = [];
+  const mergeStep = (next: ModelMetadata | null, source: string): void => {
+    if (!next) return;
+    metadata = mergeMetadataFields(metadata, next);
+    sources.push(source);
+  };
+  const currentKnownContext = (): number | undefined => {
+    if (query.knownContextWindow !== undefined) return query.knownContextWindow;
+    const current = metadata as ModelMetadata | null;
+    return current?.contextWindow;
+  };
+
+  // 1. 国内 CDN 单文件直查 modelinfo-data（约 4~7 KB），字段齐全直接返回。
+  mergeStep(await queryModelInfoData(ctx, query.modelId), "modelinfo-data");
+
+  // 2. 缺字段或未命中时查国内 CDN 的 zy-models/cn.json（约 780 KB，内存缓存 24h，含别名与 reasoning_options）。
+  if (!hasCompleteMetadata(metadata)) {
+    const lookupQuery = {
+      ...query,
+      knownContextWindow: currentKnownContext(),
+    };
+    const wasFresh = Boolean(zyCnCache && zyCnExpiresAt > Date.now());
+    let zyCatalog = await loadZyModelsCnCatalog(ctx, false);
+    let zyHit = lookupOpenRouterMetadata(zyCatalog, lookupQuery);
+    if (query.force && wasFresh && (!zyHit || !zyHit.efforts?.length)) {
+      zyCatalog = await loadZyModelsCnCatalog(ctx, true);
+      zyHit = lookupOpenRouterMetadata(zyCatalog, lookupQuery);
+    }
+    mergeStep(zyHit, "zy-models-cn");
   }
+
+  // 3. 仍缺字段时兜底 OpenRouter 服务端搜索（不再拉取全量目录）。
+  if (!hasCompleteMetadata(metadata)) {
+    const orHit = await searchOpenRouterMetadata(ctx, {
+      ...query,
+      knownContextWindow: currentKnownContext(),
+    });
+    mergeStep(orHit, "openrouter");
+  }
+
   if (!metadata) return null;
 
-  await writeCachedModelMetadata(ctx, query.providerId, query.modelId, metadata, "openrouter");
+  await writeCachedModelMetadata(ctx, query.providerId, query.modelId, metadata, sources.join("+"));
   return metadata;
 }
 
