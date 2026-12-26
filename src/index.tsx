@@ -77,7 +77,7 @@ export default function activate(ctx: PluginContext): Disposer {
   let alive = true;
 
   const stateStore = createStateStore({ ...DEFAULT_STATE }, (next) => ctx.storage.set("state", next));
-  // 尽早一次性预热全部模型推理强度到内存/localStorage，打开弹窗与切模型首帧即可命中。
+  // 尽早一次性预热全部模型推理强度到内存，打开弹窗与切模型首帧即可命中。
   void hydrateModelEfforts(ctx);
 
   ctx.storage

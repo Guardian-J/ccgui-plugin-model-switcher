@@ -54,11 +54,8 @@ const OPENROUTER_SEARCH_URL = "https://openrouter.ai/api/v1/models";
 const OPENROUTER_SEARCH_LIMIT = 20;
 const MODEL_METADATA_TTL_MS = 24 * 60 * 60 * 1000;
 const MODEL_EFFORTS_STORAGE_KEY = "model-efforts";
-const EFFORTS_SYNC_MAP_KEY = "ccgui.model-switcher.model-efforts:v1";
-const LEGACY_EFFORTS_SYNC_PREFIX = "ccgui.model-switcher.efforts-v1:";
 const memoryEfforts = new Map<string, EffortLevel[]>();
 const effortListeners = new Set<() => void>();
-let lastRawLocalMap: string | null = null;
 let hydratePromise: Promise<void> | null = null;
 let zyCnCache: OpenRouterEntry[] | null = null;
 let zyCnExpiresAt = 0;
@@ -93,35 +90,6 @@ export function subscribeModelEfforts(listener: () => void): () => void {
   };
 }
 
-function persistLocalEffortsMap(): void {
-  if (typeof localStorage === "undefined") return;
-  try {
-    const serialized = JSON.stringify(Object.fromEntries(memoryEfforts));
-    localStorage.setItem(EFFORTS_SYNC_MAP_KEY, serialized);
-    lastRawLocalMap = serialized;
-  } catch {
-    // 同步缓存写入失败时仍保留内存态。
-  }
-}
-
-function syncFromLocalEffortsMap(): void {
-  if (typeof localStorage === "undefined") return;
-  try {
-    const raw = localStorage.getItem(EFFORTS_SYNC_MAP_KEY);
-    if (!raw || raw === lastRawLocalMap) return;
-    lastRawLocalMap = raw;
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (memoryEfforts.has(key)) continue;
-      const efforts = normalizeEffortLevels(value);
-      if (efforts) memoryEfforts.set(key, efforts);
-    }
-  } catch {
-    // 损坏的本地镜像不影响主流程。
-  }
-}
-
 function rememberModelEfforts(
   providerId: string,
   modelId: string,
@@ -131,23 +99,13 @@ function rememberModelEfforts(
   const efforts = normalizeEffortLevels(value);
   const prev = memoryEfforts.get(key);
   if (!efforts) {
-    if (!prev) {
-      try {
-        if (typeof localStorage !== "undefined") localStorage.removeItem(LEGACY_EFFORTS_SYNC_PREFIX + key);
-      } catch { /* ignore */ }
-      return false;
-    }
+    if (!prev) return false;
     memoryEfforts.delete(key);
-    persistLocalEffortsMap();
-    try {
-      if (typeof localStorage !== "undefined") localStorage.removeItem(LEGACY_EFFORTS_SYNC_PREFIX + key);
-    } catch { /* ignore */ }
     notifyEffortListeners();
     return true;
   }
   if (sameEffortList(prev, efforts)) return false;
   memoryEfforts.set(key, efforts);
-  persistLocalEffortsMap();
   notifyEffortListeners();
   return true;
 }
@@ -173,12 +131,12 @@ async function persistModelEffortsUpdates(
       }
       await ctx.storage.set(MODEL_EFFORTS_STORAGE_KEY, next);
     } catch {
-      // 存储失败时内存与 localStorage 镜像仍保持有效。
+      // 存储失败时内存缓存仍保持有效。
     }
   });
 }
 
-/** 同步写入内存/localStorage 并立即通知订阅方，同时持久化到插件永久推理强度表（无 24h 过期）。 */
+/** 同步写入内存缓存并立即通知订阅方，同时持久化到 ctx.storage 永久推理强度表（无 24h 过期）。 */
 export function recordModelEfforts(
   ctx: PluginContext,
   providerId: string,
@@ -192,9 +150,8 @@ export function recordModelEfforts(
   return persistModelEffortsUpdates(ctx, { [key]: efforts ?? null });
 }
 
-/** 插件激活时一次性把持久化的全部模型推理强度预热进内存与 localStorage，避免切模型首帧闪烁默认 low~ultra。 */
+/** 插件激活时一次性把 ctx.storage 中持久化的全部模型推理强度预热进内存，避免切模型首帧闪烁默认 low~ultra。 */
 export function hydrateModelEfforts(ctx: PluginContext): Promise<void> {
-  syncFromLocalEffortsMap();
   const pending = ctx.storage.get<Record<string, unknown>>(MODEL_EFFORTS_STORAGE_KEY)
     .then((saved) => {
       if (!saved || typeof saved !== "object" || Array.isArray(saved)) return;
@@ -207,7 +164,6 @@ export function hydrateModelEfforts(ctx: PluginContext): Promise<void> {
         changed = true;
       }
       if (changed) {
-        persistLocalEffortsMap();
         notifyEffortListeners();
       }
     })
@@ -224,7 +180,6 @@ export async function migrateLegacyModelEfforts(
   entries: ReadonlyArray<{ providerId: string; modelId: string }>,
 ): Promise<void> {
   if (hydratePromise) await hydratePromise;
-  syncFromLocalEffortsMap();
   const seen = new Set<string>();
   const pendingKeys: string[] = [];
   for (const entry of entries) {
@@ -248,47 +203,25 @@ export async function migrateLegacyModelEfforts(
       if (!efforts) return;
       if (!memoryEfforts.has(key)) {
         memoryEfforts.set(key, efforts);
+        updates[key] = efforts;
       }
-      updates[key] = efforts;
     } catch {
       // 忽略单条历史缓存读取异常。
     }
   }));
 
   if (Object.keys(updates).length === 0) return;
-  persistLocalEffortsMap();
   notifyEffortListeners();
   await persistModelEffortsUpdates(ctx, updates);
 }
 
-/** 同步读取已持久化的模型推理强度档位，供模型切换首帧立即覆盖默认 low~ultra。 */
+/** 同步读取内存中的模型推理强度档位，供模型切换首帧立即覆盖默认 low~ultra。 */
 export function readCachedModelEffortsSync(
   providerId: string,
   modelId: string,
 ): readonly EffortLevel[] | undefined {
   const key = modelMetadataCacheKey(providerId, modelId);
-  const memory = memoryEfforts.get(key);
-  if (memory) return memory;
-  syncFromLocalEffortsMap();
-  const afterMap = memoryEfforts.get(key);
-  if (afterMap) return afterMap;
-  if (typeof localStorage === "undefined") return undefined;
-  try {
-    const raw = localStorage.getItem(LEGACY_EFFORTS_SYNC_PREFIX + key);
-    if (!raw) return undefined;
-    const parsed = JSON.parse(raw) as { efforts?: unknown };
-    const efforts = normalizeEffortLevels(parsed.efforts);
-    if (!efforts) {
-      localStorage.removeItem(LEGACY_EFFORTS_SYNC_PREFIX + key);
-      return undefined;
-    }
-    memoryEfforts.set(key, efforts);
-    persistLocalEffortsMap();
-    localStorage.removeItem(LEGACY_EFFORTS_SYNC_PREFIX + key);
-    return efforts;
-  } catch {
-    return undefined;
-  }
+  return memoryEfforts.get(key);
 }
 
 /**
@@ -786,12 +719,13 @@ export async function readCachedModelMetadata(
   modelId: string,
 ): Promise<ModelMetadata | null> {
   try {
+    if (hydratePromise) await hydratePromise;
     const key = modelMetadataCacheKey(providerId, modelId);
     const raw = await ctx.storage.get<CachedModelMetadata>(key);
     // 老缓存即使超过 24h TTL，只要曾查出过推理强度，仍迁移进永久表供后续 0 延迟读取。
     if (raw && typeof raw === "object") {
       const legacyEfforts = normalizeEffortLevels((raw as Partial<CachedModelMetadata>).efforts);
-      if (legacyEfforts && rememberModelEfforts(providerId, modelId, legacyEfforts)) {
+      if (legacyEfforts && !memoryEfforts.has(key) && rememberModelEfforts(providerId, modelId, legacyEfforts)) {
         void persistModelEffortsUpdates(ctx, { [key]: legacyEfforts });
       }
     }

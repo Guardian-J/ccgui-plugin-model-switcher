@@ -8,6 +8,7 @@ import {
   queryModelMetadata,
   queryProviderModelMetadata,
   readCachedModelEffortsSync,
+  readCachedModelMetadata,
   recordModelEfforts,
   subscribeModelEfforts,
   writeCachedModelMetadata,
@@ -421,7 +422,32 @@ describe("model-metadata", () => {
 
     await recordModelEfforts(ctx, "provider-live", "model-live", ["high", "xhigh"]);
     expect(readCachedModelEffortsSync("provider-live", "model-live")).toEqual(["high", "xhigh"]);
+    expect(await ctx.storage.get("model-efforts")).toEqual({
+      "model-metadata:provider-hydrated:model-h": ["low", "medium", "high"],
+      "model-metadata:provider-legacy:model-l": ["low", "high", "max"],
+      "model-metadata:provider-live:model-live": ["high", "xhigh"],
+    });
     unsubscribe();
+  });
+
+  it("does not let stale legacy model-metadata overwrite hydrated efforts in memory", async () => {
+    const ctx = createContext();
+    await ctx.storage.set("model-efforts", {
+      "model-metadata:provider-race:model-r": ["low", "high"],
+    });
+    await ctx.storage.set("model-metadata:provider-race:model-r", {
+      contextWindow: 1_048_576,
+      efforts: ["low", "medium", "high", "max"],
+      fetchedAt: Date.now() - 48 * 60 * 60 * 1000,
+      source: "query",
+    });
+
+    await hydrateModelEfforts(ctx);
+    await expect(readCachedModelMetadata(ctx, "provider-race", "model-r")).resolves.toBeNull();
+    expect(readCachedModelEffortsSync("provider-race", "model-r")).toEqual(["low", "high"]);
+    expect(await ctx.storage.get("model-efforts")).toEqual({
+      "model-metadata:provider-race:model-r": ["low", "high"],
+    });
   });
 
   it("scopes native model lookup to the active provider so same-named models across channels never collide", () => {
